@@ -3,8 +3,113 @@ package godau.fynn.usagedirectplus.webhook
 import android.content.Context
 import android.content.SharedPreferences
 import android.os.Build
+import godau.fynn.usagedirectplus.BuildConfig
+import org.json.JSONException
+import org.json.JSONObject
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
 import java.net.URI
 import java.net.URISyntaxException
+import java.net.UnknownHostException
+import java.security.SecureRandom
+import java.util.Locale
+
+/**
+ * Network policy helper that restricts cleartext HTTP strictly to loopback/private/LAN hosts
+ * when explicitly enabled (debug builds only).
+ */
+object WebhookNetworkPolicy {
+
+    fun normalizeHost(rawHost: String): String =
+        rawHost.trim()
+            .removePrefix("[")
+            .removeSuffix("]")
+            .substringBefore('%')
+            .lowercase(Locale.US)
+
+    /**
+     * Purely syntactic check (safe on the UI thread) to verify whether [rawHost] refers to a
+     * loopback, private LAN IPv4/IPv6 literal, `localhost`, or `.local` hostname.
+     */
+    fun isLocalOrPrivateHostSyntax(rawHost: String?): Boolean {
+        if (rawHost.isNullOrBlank()) return false
+        val host = normalizeHost(rawHost)
+        if (host.isEmpty()) return false
+
+        if (host == "localhost") return true
+        if (host.endsWith(".localhost")) {
+            return isValidHostnamePrefix(host.removeSuffix(".localhost"))
+        }
+        if (host.endsWith(".local")) {
+            return isValidHostnamePrefix(host.removeSuffix(".local"))
+        }
+
+        parseIpv4(host)?.let { (o0, o1) ->
+            return isPrivateOrLoopbackIpv4(o0, o1)
+        }
+
+        if (host.contains(':') && host.all { it in '0'..'9' || it in 'a'..'f' || it == ':' || it == '.' }) {
+            return try {
+                // Numeric literal only — does not trigger DNS lookup.
+                isLocalOrPrivateAddress(InetAddress.getByName(host))
+            } catch (_: UnknownHostException) {
+                false
+            }
+        }
+
+        return false
+    }
+
+    /**
+     * Verifies a resolved [InetAddress] is loopback, private RFC1918 IPv4, IPv6 link-local,
+     * or IPv6 Unique Local Address (ULA `fc00::/7`).
+     */
+    fun isLocalOrPrivateAddress(address: InetAddress): Boolean = when (address) {
+        is Inet4Address -> {
+            val bytes = address.address
+            isPrivateOrLoopbackIpv4(bytes[0].toInt() and 0xFF, bytes[1].toInt() and 0xFF)
+        }
+        is Inet6Address -> {
+            val firstByte = address.address[0].toInt() and 0xFF
+            address.isLoopbackAddress ||
+                address.isLinkLocalAddress ||
+                ((firstByte and 0xFE) == 0xFC)
+        }
+        else -> false
+    }
+
+    private fun isPrivateOrLoopbackIpv4(o0: Int, o1: Int): Boolean =
+        o0 == 127 ||
+            o0 == 10 ||
+            (o0 == 192 && o1 == 168) ||
+            (o0 == 172 && o1 in 16..31)
+
+    private fun isValidHostnamePrefix(prefix: String): Boolean {
+        if (prefix.isEmpty()) return false
+        val labels = prefix.split('.')
+        return labels.all { label ->
+            label.isNotEmpty() &&
+                !label.startsWith('-') &&
+                !label.endsWith('-') &&
+                label.all { ch -> ch in 'a'..'z' || ch in '0'..'9' || ch == '-' }
+        }
+    }
+
+    private fun parseIpv4(host: String): Pair<Int, Int>? {
+        val parts = host.split('.')
+        if (parts.size != 4) return null
+        val octets = IntArray(4)
+        for (i in 0 until 4) {
+            val part = parts[i]
+            if (part.isEmpty() || part.length > 3 || !part.all { it in '0'..'9' }) return null
+            val value = part.toIntOrNull() ?: return null
+            if (value !in 0..255) return null
+            octets[i] = value
+        }
+        return octets[0] to octets[1]
+    }
+}
 
 /**
  * User configuration for optional HTTPS webhook synchronization.
@@ -18,17 +123,21 @@ data class WebhookConfig(
     val bearerToken: String = "",
     val deviceId: String = "",
     val intervalHours: Long = WebhookConfigStore.DEFAULT_INTERVAL_HOURS,
-    val wifiOnly: Boolean = false
+    val wifiOnly: Boolean = false,
+    val includeAppMetadata: Boolean = true,
+    val includeAppIcons: Boolean = true,
+    val excludedPackages: Set<String> = emptySet(),
+    val hiddenPackages: Set<String> = emptySet()
 ) {
     sealed class ValidationResult {
         object Valid : ValidationResult()
         data class Invalid(val reason: String) : ValidationResult()
     }
 
-    fun effectiveDeviceId(fallback: String = WebhookConfigStore.defaultDeviceId()): String =
+    fun effectiveDeviceId(fallback: String = WebhookConfigStore.generateOpaqueDeviceId()): String =
         deviceId.trim().ifEmpty { fallback }
 
-    fun validate(): ValidationResult {
+    fun validate(allowLocalHttp: Boolean = BuildConfig.DEBUG): ValidationResult {
         val url = endpointUrl.trim()
         if (url.isEmpty()) {
             return ValidationResult.Invalid("Endpoint URL is required")
@@ -41,11 +150,28 @@ data class WebhookConfig(
         } catch (_: URISyntaxException) {
             return ValidationResult.Invalid("Endpoint URL is not valid")
         }
-        if (!"https".equals(parsed.scheme, ignoreCase = true)) {
-            return ValidationResult.Invalid("Endpoint URL must use https://")
-        }
-        if (parsed.host.isNullOrBlank()) {
-            return ValidationResult.Invalid("Endpoint URL must include a host")
+        val scheme = parsed.scheme.orEmpty().lowercase(Locale.US)
+        val host = parsed.host
+        when (scheme) {
+            "https" -> {
+                if (host.isNullOrBlank()) {
+                    return ValidationResult.Invalid("Endpoint URL must include a host")
+                }
+            }
+            "http" -> {
+                if (!allowLocalHttp) {
+                    return ValidationResult.Invalid("Endpoint URL must use https://")
+                }
+                if (host.isNullOrBlank()) {
+                    return ValidationResult.Invalid("Endpoint URL must include a host")
+                }
+                if (!WebhookNetworkPolicy.isLocalOrPrivateHostSyntax(host)) {
+                    return ValidationResult.Invalid(
+                        "Cleartext HTTP is only allowed for local/LAN hosts in debug builds; use https:// for public hosts"
+                    )
+                }
+            }
+            else -> return ValidationResult.Invalid("Endpoint URL must use https://")
         }
         if (hmacSecret.trim().isEmpty() && bearerToken.trim().isEmpty()) {
             return ValidationResult.Invalid("Provide an HMAC secret, a Bearer token, or both")
@@ -61,7 +187,9 @@ data class WebhookConfig(
         val redactedBearer = if (bearerToken.isEmpty()) "" else "[REDACTED]"
         return "WebhookConfig(enabled=$enabled, endpointUrl='$endpointUrl', " +
             "hmacSecret='$redactedHmac', bearerToken='$redactedBearer', " +
-            "deviceId='$deviceId', intervalHours=$intervalHours, wifiOnly=$wifiOnly)"
+            "deviceId='$deviceId', intervalHours=$intervalHours, wifiOnly=$wifiOnly, " +
+            "includeAppMetadata=$includeAppMetadata, includeAppIcons=$includeAppIcons, " +
+            "excludedPackagesCount=${excludedPackages.size}, hiddenPackagesCount=${hiddenPackages.size})"
     }
 }
 
@@ -91,28 +219,87 @@ data class WebhookSyncStatus(
  * That file is explicitly excluded from Android Auto Backup and device-transfer backups via
  * `res/xml/backup_rules.xml` and `res/xml/data_extraction_rules.xml`.
  */
-class WebhookConfigStore(private val prefs: SharedPreferences) {
+class WebhookConfigStore(
+    private val prefs: SharedPreferences,
+    private val random: SecureRandom = SecureRandom(),
+    private val legacyDeviceIdProvider: () -> String = { legacyModelDeviceId() }
+) {
+
+    fun hasSyncedHistory(): Boolean {
+        val cursor = loadCursor()
+        return cursor.intervalEndTime >= 0L ||
+            cursor.screenEventTimestamp >= 0L ||
+            prefs.getLong(PREF_LAST_SYNC_TIME, 0L) > 0L
+    }
+
+    /**
+     * Returns the persisted device ID, initializing it once if absent.
+     *
+     * Soft migration from v0.10.0: if prior synced history already exists without a persisted
+     * `device_id`, preserve the sanitized `Build.MODEL` identifier so existing server history
+     * is not split into two devices. New setups receive an opaque `dev_<12 hex>` identifier.
+     */
+    fun ensureDeviceId(): String {
+        val existing = prefs.getString(PREF_DEVICE_ID, "")?.trim().orEmpty()
+        if (existing.isNotEmpty()) return existing
+
+        val assigned = if (hasSyncedHistory()) {
+            legacyDeviceIdProvider().trim().ifEmpty { "android-device" }
+        } else {
+            generateOpaqueDeviceId(random)
+        }
+        prefs.edit().putString(PREF_DEVICE_ID, assigned).apply()
+        return assigned
+    }
+
+    /**
+     * Generates and persists a fresh opaque `dev_<12 hex>` device identifier.
+     */
+    fun regenerateDeviceId(): String {
+        val fresh = generateOpaqueDeviceId(random)
+        prefs.edit().putString(PREF_DEVICE_ID, fresh).apply()
+        return fresh
+    }
 
     fun loadConfig(): WebhookConfig = WebhookConfig(
         enabled = prefs.getBoolean(PREF_ENABLED, false),
         endpointUrl = prefs.getString(PREF_ENDPOINT_URL, "") ?: "",
         hmacSecret = prefs.getString(PREF_HMAC_SECRET, "") ?: "",
         bearerToken = prefs.getString(PREF_BEARER_TOKEN, "") ?: "",
-        deviceId = prefs.getString(PREF_DEVICE_ID, "") ?: "",
+        deviceId = ensureDeviceId(),
         intervalHours = prefs.getLong(PREF_INTERVAL_HOURS, DEFAULT_INTERVAL_HOURS),
-        wifiOnly = prefs.getBoolean(PREF_WIFI_ONLY, false)
+        wifiOnly = prefs.getBoolean(PREF_WIFI_ONLY, false),
+        includeAppMetadata = prefs.getBoolean(PREF_INCLUDE_APP_METADATA, true),
+        includeAppIcons = prefs.getBoolean(PREF_INCLUDE_APP_ICONS, true),
+        excludedPackages = prefs.getStringSet(PREF_EXCLUDED_PACKAGES, null)?.toSet().orEmpty(),
+        hiddenPackages = prefs.getStringSet(PREF_HIDDEN_PACKAGES, null)?.toSet().orEmpty()
     )
 
     fun saveConfig(config: WebhookConfig) {
-        prefs.edit()
+        val previousUrl = prefs.getString(PREF_ENDPOINT_URL, "")?.trim().orEmpty()
+        val newUrl = config.endpointUrl.trim()
+        val effectiveId = config.deviceId.trim().ifEmpty { ensureDeviceId() }
+        val excludedCopy = sanitizePackageSet(config.excludedPackages)
+        val hiddenCopy = sanitizePackageSet(config.hiddenPackages)
+
+        val editor = prefs.edit()
             .putBoolean(PREF_ENABLED, config.enabled)
-            .putString(PREF_ENDPOINT_URL, config.endpointUrl.trim())
+            .putString(PREF_ENDPOINT_URL, newUrl)
             .putString(PREF_HMAC_SECRET, config.hmacSecret.trim())
             .putString(PREF_BEARER_TOKEN, config.bearerToken.trim())
-            .putString(PREF_DEVICE_ID, config.deviceId.trim())
+            .putString(PREF_DEVICE_ID, effectiveId)
             .putLong(PREF_INTERVAL_HOURS, config.intervalHours)
             .putBoolean(PREF_WIFI_ONLY, config.wifiOnly)
-            .apply()
+            .putBoolean(PREF_INCLUDE_APP_METADATA, config.includeAppMetadata)
+            .putBoolean(PREF_INCLUDE_APP_ICONS, config.includeAppIcons)
+            .putStringSet(PREF_EXCLUDED_PACKAGES, excludedCopy)
+            .putStringSet(PREF_HIDDEN_PACKAGES, hiddenCopy)
+
+        if (previousUrl != newUrl) {
+            editor.remove(PREF_ICON_CACHE_URL)
+                .remove(PREF_ICON_HASHES_JSON)
+        }
+        editor.apply()
     }
 
     fun loadCursor(): WebhookSyncCursor = WebhookSyncCursor(
@@ -136,8 +323,72 @@ class WebhookConfigStore(private val prefs: SharedPreferences) {
     fun resetCursor() {
         saveCursor(WebhookSyncCursor())
         prefs.edit()
+            .remove(PREF_ICON_CACHE_URL)
+            .remove(PREF_ICON_HASHES_JSON)
             .putString(PREF_LAST_SYNC_STATUS, "Cursor reset (full re-sync pending)")
             .putInt(PREF_CONSECUTIVE_FAILURES, 0)
+            .apply()
+    }
+
+    /**
+     * Loads the `package -> iconHash` map acknowledged (`2xx`) by [endpointUrl].
+     * Returns an empty map when the cached URL differs or is corrupted.
+     */
+    fun loadSyncedIconHashes(endpointUrl: String): Map<String, String> {
+        val normalizedUrl = endpointUrl.trim()
+        if (normalizedUrl.isEmpty()) return emptyMap()
+        val cachedUrl = prefs.getString(PREF_ICON_CACHE_URL, "")?.trim().orEmpty()
+        if (cachedUrl != normalizedUrl) return emptyMap()
+        val raw = prefs.getString(PREF_ICON_HASHES_JSON, null) ?: return emptyMap()
+        return try {
+            val json = JSONObject(raw)
+            val result = LinkedHashMap<String, String>(json.length())
+            val keys = json.keys()
+            while (keys.hasNext()) {
+                val pkg = keys.next()
+                val hash = json.optString(pkg, "").trim()
+                if (pkg.isNotEmpty() && hash.isNotEmpty()) {
+                    result[pkg] = hash
+                }
+            }
+            result
+        } catch (_: JSONException) {
+            emptyMap()
+        }
+    }
+
+    /**
+     * Merges [newHashes] into the acknowledged icon cache scoped to [endpointUrl].
+     * Must only be called after a `2xx` response from the endpoint.
+     */
+    fun recordSyncedIconHashes(endpointUrl: String, newHashes: Map<String, String>) {
+        val normalizedUrl = endpointUrl.trim()
+        if (normalizedUrl.isEmpty()) return
+        val cachedUrl = prefs.getString(PREF_ICON_CACHE_URL, "")?.trim().orEmpty()
+        if (newHashes.isEmpty() && cachedUrl == normalizedUrl) return
+
+        val merged = LinkedHashMap(loadSyncedIconHashes(normalizedUrl))
+        for ((pkg, hash) in newHashes) {
+            val cleanPkg = pkg.trim()
+            val cleanHash = hash.trim()
+            if (cleanPkg.isNotEmpty() && cleanHash.isNotEmpty()) {
+                merged[cleanPkg] = cleanHash
+            }
+        }
+        val json = JSONObject()
+        for ((pkg, hash) in merged) {
+            json.put(pkg, hash)
+        }
+        prefs.edit()
+            .putString(PREF_ICON_CACHE_URL, normalizedUrl)
+            .putString(PREF_ICON_HASHES_JSON, json.toString())
+            .apply()
+    }
+
+    fun clearSyncedIconHashes() {
+        prefs.edit()
+            .remove(PREF_ICON_CACHE_URL)
+            .remove(PREF_ICON_HASHES_JSON)
             .apply()
     }
 
@@ -170,6 +421,15 @@ class WebhookConfigStore(private val prefs: SharedPreferences) {
             .apply()
     }
 
+    private fun sanitizePackageSet(packages: Set<String>): HashSet<String> {
+        val copy = HashSet<String>(packages.size)
+        for (pkg in packages) {
+            val trimmed = pkg.trim()
+            if (trimmed.isNotEmpty()) copy.add(trimmed)
+        }
+        return copy
+    }
+
     companion object {
         const val PREFS_NAME = "webhook_sync"
         const val DEFAULT_INTERVAL_HOURS = 12L
@@ -182,6 +442,12 @@ class WebhookConfigStore(private val prefs: SharedPreferences) {
         const val PREF_DEVICE_ID = "device_id"
         const val PREF_INTERVAL_HOURS = "interval_hours"
         const val PREF_WIFI_ONLY = "wifi_only"
+        const val PREF_INCLUDE_APP_METADATA = "include_app_metadata"
+        const val PREF_INCLUDE_APP_ICONS = "include_app_icons"
+        const val PREF_EXCLUDED_PACKAGES = "excluded_packages"
+        const val PREF_HIDDEN_PACKAGES = "hidden_packages"
+        const val PREF_ICON_CACHE_URL = "icon_cache_url"
+        const val PREF_ICON_HASHES_JSON = "icon_hashes_json"
 
         const val PREF_CURSOR_INTERVAL_END_TIME = "cursor_interval_end_time"
         const val PREF_CURSOR_INTERVAL_BEGIN_TIME = "cursor_interval_begin_time"
@@ -193,21 +459,45 @@ class WebhookConfigStore(private val prefs: SharedPreferences) {
         const val PREF_LAST_SYNC_STATUS = "last_sync_status"
         const val PREF_CONSECUTIVE_FAILURES = "consecutive_failures"
 
+        private val HEX_CHARS = "0123456789abcdef".toCharArray()
+
         @JvmStatic
         fun of(context: Context): WebhookConfigStore = WebhookConfigStore(
             context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         )
 
         /**
-         * Derives a stable, URL-safe default device identifier from [Build.MODEL].
+         * Generates an opaque device identifier of the form `dev_<12 lowercase hex>`.
          */
-        fun defaultDeviceId(): String {
-            val raw = Build.MODEL.orEmpty().trim().lowercase()
+        fun generateOpaqueDeviceId(random: SecureRandom = SecureRandom()): String {
+            val bytes = ByteArray(6)
+            random.nextBytes(bytes)
+            val sb = StringBuilder(16)
+            sb.append("dev_")
+            for (b in bytes) {
+                val v = b.toInt() and 0xFF
+                sb.append(HEX_CHARS[v ushr 4])
+                sb.append(HEX_CHARS[v and 0x0F])
+            }
+            return sb.toString()
+        }
+
+        /**
+         * Derives the legacy v0.10.0 URL-safe device identifier from [Build.MODEL].
+         * Used solely for soft-migrating existing installations that already synced data.
+         */
+        fun legacyModelDeviceId(rawModel: String = Build.MODEL.orEmpty()): String {
+            val raw = rawModel.trim().lowercase(Locale.US)
             if (raw.isEmpty()) return "android-device"
             val sanitized = raw
                 .replace(Regex("[^a-z0-9]+"), "-")
                 .trim('-')
             return sanitized.ifEmpty { "android-device" }
         }
+
+        /**
+         * Generates a default opaque device identifier.
+         */
+        fun defaultDeviceId(): String = generateOpaqueDeviceId()
     }
 }

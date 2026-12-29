@@ -1,8 +1,10 @@
 package godau.fynn.usagedirectplus.webhook
 
+import godau.fynn.usagedirectplus.BuildConfig
 import java.io.IOException
 import java.io.InputStream
 import java.net.HttpURLConnection
+import java.net.InetAddress
 import java.net.URL
 
 data class WebhookRequest(
@@ -26,17 +28,38 @@ fun interface WebhookTransport {
 
 /**
  * Minimal HTTPS transport backed by [HttpURLConnection] with strict TLS and redirect protection.
+ *
+ * When [allowLocalHttp] is `true` (defaulting to `BuildConfig.DEBUG`), cleartext `http://` is
+ * permitted strictly for loopback, RFC1918 private IPv4, IPv6 loopback/link-local/ULA,
+ * `localhost`, and `.local` hosts after verifying all resolved [InetAddress] entries.
  */
 class HttpsWebhookTransport(
     private val connectTimeoutMs: Int = DEFAULT_CONNECT_TIMEOUT_MS,
-    private val readTimeoutMs: Int = DEFAULT_READ_TIMEOUT_MS
+    private val readTimeoutMs: Int = DEFAULT_READ_TIMEOUT_MS,
+    private val allowLocalHttp: Boolean = BuildConfig.DEBUG,
+    private val dnsResolver: (String) -> Array<InetAddress> = { host -> InetAddress.getAllByName(host) }
 ) : WebhookTransport {
 
     @Throws(IOException::class)
     override fun post(request: WebhookRequest): WebhookResponse {
         val url = URL(request.endpointUrl)
-        if (!"https".equals(url.protocol, ignoreCase = true)) {
-            throw IOException("HTTPS is required for webhook delivery")
+        val protocol = url.protocol.orEmpty()
+        when {
+            "https".equals(protocol, ignoreCase = true) -> Unit
+            "http".equals(protocol, ignoreCase = true) && allowLocalHttp -> {
+                if (!WebhookNetworkPolicy.isLocalOrPrivateHostSyntax(url.host)) {
+                    throw IOException("Cleartext HTTP is only allowed for local/private hosts in debug builds")
+                }
+                val cleanHost = WebhookNetworkPolicy.normalizeHost(url.host.orEmpty())
+                val addresses = dnsResolver(cleanHost)
+                if (addresses.isEmpty()) {
+                    throw IOException("Could not resolve local host: $cleanHost")
+                }
+                if (addresses.any { !WebhookNetworkPolicy.isLocalOrPrivateAddress(it) }) {
+                    throw IOException("Resolved host address is not local/private; HTTPS is required")
+                }
+            }
+            else -> throw IOException("HTTPS is required for webhook delivery")
         }
 
         val connection = (url.openConnection() as HttpURLConnection).apply {
