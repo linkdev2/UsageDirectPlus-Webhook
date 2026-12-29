@@ -11,7 +11,7 @@ This fork of **UsageDirectPlus** adds optional, incremental HTTPS webhook delive
 - **Backup exclusion:** Credentials, app rules, and the icon hash cache live in a dedicated `SharedPreferences` file (`webhook_sync.xml`) excluded from Android Auto Backup and device-transfer backups (`backup_rules.xml`, `data_extraction_rules.xml`).
 - **Redacted diagnostics:** Secrets are never logged, shown in toasts, or included in `WebhookConfig.toString()`.
 - **Local privacy rules:** Packages selected in **Excluded (Privacy)** are stripped before JSON serialization and never leave the device.
-- **Zero network on idle:** When no new non-excluded rows exist past the stored composite cursor, no HTTP request is sent.
+- **Zero network on idle:** When no new non-excluded rows exist past the stored composite cursor and no pending app metadata changes are queued, no HTTP request is sent.
 - **Zero extra permissions or libraries:** Reuses `QUERY_ALL_PACKAGES`, `PackageManager`, `AppColorDao`, `androidx.palette.graphics.Palette`, and Android's native WebP encoder.
 
 ### Local HTTP Testing (`debug` Builds Only)
@@ -117,7 +117,64 @@ All new top-level fields (`deviceMeta`, `appMetadata`) are **optional** and cont
 }
 ```
 
-> `appLabels` and `appMetadata` only include distinct packages present in the batch's `usageIntervals` (in insertion order). In this example, `com.google.android.apps.nexuslauncher` omits `iconWebpBase64` because its `iconHash` was already acknowledged (`2xx`) in an earlier batch.
+> `appLabels` and `appMetadata` include distinct non-excluded packages present in the batch's `usageIntervals` (in insertion order), plus any queued packages with pending metadata changes (see **Lightweight Metadata-Only Batches** below). In this example, `com.google.android.apps.nexuslauncher` omits `iconWebpBase64` because its `iconHash` was already acknowledged (`2xx`) in an earlier batch.
+
+### Lightweight Metadata-Only Batches (Instant `hiddenByUser` & Color Sync)
+
+When you toggle an app under **Hidden (`hiddenByUser`)** in **App rules** or assign/remove/reorder a custom color in **Color apps**, the client queues the affected non-excluded package names in `pending_metadata_packages` (in `webhook_sync.xml`) and, when **Include app details** and webhook sync are active, triggers an immediate background flush — no **Reset sync cursor** required.
+
+- If new `usageIntervals` or `screenEvents` are waiting in the first batch, pending packages are piggybacked onto that first batch (`appLabels` and `appMetadata`).
+- If no new rows exist past the composite cursor, the client sends a **single lightweight metadata-only batch** with `usageIntervals: []` and `screenEvents: []`:
+
+```json
+{
+  "schemaVersion": 1,
+  "deviceId": "dev_9f3c2a1b4d5e",
+  "sentAt": 1766960100000,
+  "timezone": "America/Argentina/Buenos_Aires",
+  "deviceMeta": {
+    "manufacturer": "Google",
+    "model": "Pixel 8",
+    "androidVersion": "15",
+    "sdkInt": 35
+  },
+  "appLabels": {
+    "com.example.app": "Example App"
+  },
+  "appMetadata": {
+    "com.example.app": {
+      "label": "Example App",
+      "isLauncher": false,
+      "hasLaunchIntent": true,
+      "isSystemApp": false,
+      "hiddenByUser": true,
+      "category": "social",
+      "accentColor": "#25D366",
+      "iconHash": "9f3c2a1b4d5e6f70"
+    }
+  },
+  "usageIntervals": [],
+  "screenEvents": []
+}
+```
+
+- **Strict privacy:** Packages in `excludedPackages` are never queued or included in metadata-only batches.
+- **Atomic acknowledgment:** Queued packages are removed from `pending_metadata_packages` **strictly after receiving a `2xx` response**. On network errors, `429`, or `5xx`, they are retained and retried automatically.
+- **Cursor safety:** Metadata-only batches never advance or reset the `usageIntervals` / `screenEvents` cursors.
+- **Cursor reset:** Tapping **Reset sync cursor** also clears `pending_metadata_packages` because the next full re-sync will upload current metadata for all apps.
+
+### Custom Sync Intervals (`1 min` – `7 days`)
+
+The webhook sync interval is configurable in minutes (`interval_minutes`, default `720` = 12 hours, valid range `1` to `10,080` minutes / 7 days). Legacy installations upgrading from `v0.10.0` or `v0.11.0` automatically migrate the previous `interval_hours` preference (`interval_hours * 60`).
+
+Because Android's `PeriodicWorkRequest` enforces a hard minimum of **15 minutes**, the client chooses the scheduling strategy automatically (with zero extra permissions):
+
+| Interval | Scheduling Strategy | Notes |
+| :--- | :--- | :--- |
+| **`≥ 15 min`** | `PeriodicWorkRequest` (`webhook_sync`) | Standard battery-friendly periodic background work. |
+| **`1 – 14 min`** | Chained `OneTimeWorkRequest` (`webhook_sync_fast`) | Uses `setInitialDelay(N, MINUTES)` and reschedules after each `Success` or `TransientFailure`. May use more battery and can be delayed by Android Doze unless battery optimization is disabled. Stops cleanly on `PermanentFailure` or when webhook sync is disabled. |
+
+Disabling webhook sync cancels periodic, chained fast-interval, and pending metadata-flush jobs. On boot, app update, or timezone/time changes, `BootReceiver` restores the appropriate schedule whenever webhook sync is enabled and valid.
 
 ### `deviceId` Lifecycle & Soft Migration
 
