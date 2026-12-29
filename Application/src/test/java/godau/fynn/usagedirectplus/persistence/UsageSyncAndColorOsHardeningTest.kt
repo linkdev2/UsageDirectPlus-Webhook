@@ -289,13 +289,13 @@ class UsageSyncAndColorOsHardeningTest {
         Shadows.shadowOf(Looper.getMainLooper()).idle()
         assertThat(wm.getWorkInfosForUniqueWork(WebhookSyncWorker.WORK_NAME).get()).isEmpty()
 
-        // 3. Enabled and valid -> scheduled
+        // 3. Enabled and valid (>= 15 min) -> periodic work scheduled
         webhookStore.saveConfig(
             WebhookConfig(
                 enabled = true,
                 endpointUrl = "https://example.com/ingest",
                 hmacSecret = "boot-secret",
-                intervalHours = 12L,
+                intervalMinutes = 720L,
                 wifiOnly = true
             )
         )
@@ -304,5 +304,23 @@ class UsageSyncAndColorOsHardeningTest {
         val webhookInfos = wm.getWorkInfosForUniqueWork(WebhookSyncWorker.WORK_NAME).get()
         assertThat(webhookInfos).hasSize(1)
         assertThat(webhookInfos[0].state).isIn(listOf(WorkInfo.State.ENQUEUED, WorkInfo.State.RUNNING))
+
+        // 4. Enabled and valid (< 15 min) -> fast chained one-time work scheduled
+        webhookStore.saveConfig(
+            WebhookConfig(
+                enabled = true,
+                endpointUrl = "https://example.com/ingest",
+                hmacSecret = "boot-secret",
+                intervalMinutes = 5L,
+                wifiOnly = false
+            )
+        )
+        receiver.onReceive(context, Intent(Intent.ACTION_BOOT_COMPLETED))
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        val fastInfos = wm.getWorkInfosForUniqueWork(WebhookSyncWorker.WORK_NAME_FAST).get()
+        assertThat(fastInfos).hasSize(1)
+        assertThat(fastInfos[0].state).isIn(listOf(WorkInfo.State.ENQUEUED, WorkInfo.State.RUNNING))
+        assertThat(wm.getWorkInfosForUniqueWork(WebhookSyncWorker.WORK_NAME).get()[0].state)
+            .isEqualTo(WorkInfo.State.CANCELLED)
     }
 }

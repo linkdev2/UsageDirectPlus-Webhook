@@ -280,4 +280,64 @@ class WebhookPayloadBuilderTest {
         assertThat(hash1).isEqualTo(hash2)
         assertThat(hash1).isNotEqualTo(hash3)
     }
+
+    @Test
+    fun buildPayloadIncludesExtraMetadataPackagesFiltersExcludedAndDeduplicates() {
+        val intervals = listOf(UsageInterval(1_000L, 2_000L, "com.interval.app"))
+        var capturedPkgs: Set<String> = emptySet()
+
+        val metadataOnly = WebhookPayloadBuilder.buildPayload(
+            deviceId = "dev_112233445566",
+            sentAtMs = 1_700_000_000_000L,
+            timezoneId = "UTC",
+            intervals = emptyList(),
+            screenEvents = emptyList(),
+            labelResolver = AppLabelResolver { "Label:$it" },
+            deviceMeta = DeviceMetadata("Google", "Pixel 8", "15", 35),
+            appMetadataResolver = AppMetadataResolver { pkgs, _, _, hidden ->
+                capturedPkgs = pkgs
+                pkgs.associateWith { pkg ->
+                    AppMetadata(
+                        label = "Label:$pkg",
+                        hiddenByUser = pkg in hidden,
+                        accentColor = if (pkg == "com.color.app") "#FF5500" else null
+                    )
+                }
+            },
+            excludedPackages = setOf("com.private.app"),
+            hiddenPackages = setOf("com.hidden.app", "com.private.app"),
+            extraMetadataPackages = setOf("com.hidden.app", "com.unhidden.app", "com.color.app", "com.private.app", "  ")
+        )
+
+        assertThat(capturedPkgs).containsExactly("com.hidden.app", "com.unhidden.app", "com.color.app")
+        val raw = String(metadataOnly.body, Charsets.UTF_8)
+        assertThat(raw).doesNotContain("com.private.app")
+
+        val json = JSONObject(raw)
+        assertThat(json.getJSONArray("usageIntervals").length()).isEqualTo(0)
+        assertThat(json.getJSONArray("screenEvents").length()).isEqualTo(0)
+        val appLabels = json.getJSONObject("appLabels")
+        assertThat(appLabels.length()).isEqualTo(3)
+        val appMeta = json.getJSONObject("appMetadata")
+        assertThat(appMeta.getJSONObject("com.hidden.app").getBoolean("hiddenByUser")).isTrue()
+        assertThat(appMeta.getJSONObject("com.unhidden.app").getBoolean("hiddenByUser")).isFalse()
+        assertThat(appMeta.getJSONObject("com.color.app").getString("accentColor")).isEqualTo("#FF5500")
+
+        // Deduplicates when extraMetadataPackages overlaps with interval packages.
+        val merged = WebhookPayloadBuilder.buildPayload(
+            deviceId = "dev_112233445566",
+            sentAtMs = 1_700_000_000_000L,
+            timezoneId = "UTC",
+            intervals = intervals,
+            screenEvents = emptyList(),
+            labelResolver = AppLabelResolver { "Label:$it" },
+            appMetadataResolver = AppMetadataResolver { pkgs, _, _, _ ->
+                capturedPkgs = pkgs
+                pkgs.associateWith { AppMetadata(label = "Label:$it") }
+            },
+            extraMetadataPackages = setOf("com.interval.app", "com.extra.app")
+        )
+        assertThat(capturedPkgs).containsExactly("com.interval.app", "com.extra.app").inOrder()
+        assertThat(JSONObject(String(merged.body, Charsets.UTF_8)).getJSONArray("usageIntervals").length()).isEqualTo(1)
+    }
 }

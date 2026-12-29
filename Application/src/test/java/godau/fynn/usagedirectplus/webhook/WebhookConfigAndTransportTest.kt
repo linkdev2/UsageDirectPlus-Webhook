@@ -290,4 +290,93 @@ class WebhookConfigAndTransportTest {
             db.close()
         }
     }
+
+    @Test
+    fun intervalMinutesMigratesFromLegacyIntervalHoursAndRespectsPrecedence() {
+        val prefs = context.getSharedPreferences(WebhookConfigStore.PREFS_NAME, Context.MODE_PRIVATE)
+
+        // Fresh install defaults to 720 minutes (12h).
+        val freshStore = WebhookConfigStore(prefs)
+        assertThat(freshStore.loadConfig().intervalMinutes).isEqualTo(720L)
+
+        // Legacy interval_hours migrates automatically to interval_minutes (* 60).
+        for (hours in listOf(6L, 12L, 24L)) {
+            prefs.edit().clear().putLong(WebhookConfigStore.PREF_INTERVAL_HOURS, hours).commit()
+            val store = WebhookConfigStore(prefs)
+            assertThat(store.loadConfig().intervalMinutes).isEqualTo(hours * 60L)
+            assertThat(prefs.contains(WebhookConfigStore.PREF_INTERVAL_MINUTES)).isTrue()
+            assertThat(prefs.getLong(WebhookConfigStore.PREF_INTERVAL_MINUTES, -1L)).isEqualTo(hours * 60L)
+        }
+
+        // Existing interval_minutes takes strict precedence over legacy interval_hours.
+        prefs.edit()
+            .clear()
+            .putLong(WebhookConfigStore.PREF_INTERVAL_HOURS, 24L)
+            .putLong(WebhookConfigStore.PREF_INTERVAL_MINUTES, 5L)
+            .commit()
+        assertThat(WebhookConfigStore(prefs).loadConfig().intervalMinutes).isEqualTo(5L)
+
+        // Out-of-range legacy hours clamp or fall back safely.
+        prefs.edit().clear().putLong(WebhookConfigStore.PREF_INTERVAL_HOURS, 0L).commit()
+        assertThat(WebhookConfigStore(prefs).loadConfig().intervalMinutes).isEqualTo(720L)
+    }
+
+    @Test
+    fun intervalMinutesValidationEnforcesBounds() {
+        val base = WebhookConfig(endpointUrl = "https://example.com/ingest", hmacSecret = "secret")
+        assertThat(base.copy(intervalMinutes = -1L).validate(false))
+            .isInstanceOf(WebhookConfig.ValidationResult.Invalid::class.java)
+        assertThat(base.copy(intervalMinutes = 0L).validate(false))
+            .isInstanceOf(WebhookConfig.ValidationResult.Invalid::class.java)
+        assertThat(base.copy(intervalMinutes = 1L).validate(false))
+            .isEqualTo(WebhookConfig.ValidationResult.Valid)
+        assertThat(base.copy(intervalMinutes = 14L).validate(false))
+            .isEqualTo(WebhookConfig.ValidationResult.Valid)
+        assertThat(base.copy(intervalMinutes = 15L).validate(false))
+            .isEqualTo(WebhookConfig.ValidationResult.Valid)
+        assertThat(base.copy(intervalMinutes = 720L).validate(false))
+            .isEqualTo(WebhookConfig.ValidationResult.Valid)
+        assertThat(base.copy(intervalMinutes = 10_080L).validate(false))
+            .isEqualTo(WebhookConfig.ValidationResult.Valid)
+        assertThat(base.copy(intervalMinutes = 10_081L).validate(false))
+            .isInstanceOf(WebhookConfig.ValidationResult.Invalid::class.java)
+
+        assertThat(base.copy(intervalMinutes = 5L).toString()).contains("intervalMinutes=5")
+    }
+
+    @Test
+    fun pendingMetadataQueuePersistsPurgesExcludedAndClearsOnReset() {
+        val store = WebhookConfigStore.of(context)
+        assertThat(store.loadPendingMetadataPackages()).isEmpty()
+
+        store.addPendingMetadataPackages(listOf("com.app.a", " com.app.b ", "", "com.app.c"))
+        assertThat(store.loadPendingMetadataPackages())
+            .containsExactly("com.app.a", "com.app.b", "com.app.c")
+
+        store.removePendingMetadataPackages(listOf("com.app.b"))
+        assertThat(store.loadPendingMetadataPackages())
+            .containsExactly("com.app.a", "com.app.c")
+
+        // Saving excludedPackages immediately purges them from pending metadata queue.
+        store.saveConfig(
+            WebhookConfig(
+                endpointUrl = "https://example.com/ingest",
+                hmacSecret = "s",
+                excludedPackages = setOf("com.app.a")
+            )
+        )
+        assertThat(store.loadPendingMetadataPackages()).containsExactly("com.app.c")
+
+        // resetCursor clears any remaining pending metadata packages.
+        store.resetCursor()
+        assertThat(store.loadPendingMetadataPackages()).isEmpty()
+
+        // Symmetric diff for hiddenPackages excludes privacy-excluded packages.
+        val diff = WebhookConfigStore.computeHiddenMetadataDiff(
+            oldHidden = setOf("com.keep", "com.unhide", "com.excluded.old"),
+            newHidden = setOf("com.keep", "com.hide", "com.excluded.new"),
+            excludedPackages = setOf("com.excluded.old", "com.excluded.new")
+        )
+        assertThat(diff).containsExactly("com.unhide", "com.hide")
+    }
 }

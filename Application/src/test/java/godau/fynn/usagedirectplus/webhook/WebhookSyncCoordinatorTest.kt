@@ -57,7 +57,7 @@ class WebhookSyncCoordinatorTest {
         hmacSecret = hmacSecret,
         bearerToken = bearerToken,
         deviceId = "dev_112233445566",
-        intervalHours = 12L,
+        intervalMinutes = 720L,
         wifiOnly = false,
         includeAppMetadata = includeAppMetadata,
         includeAppIcons = includeAppIcons,
@@ -443,5 +443,124 @@ class WebhookSyncCoordinatorTest {
         assertThat(rendered).contains("[REDACTED]")
         assertThat(rendered).contains("excludedPackagesCount=1")
         assertThat(rendered).contains("hiddenPackagesCount=2")
+    }
+
+    @Test
+    fun pendingMetadataSendsLightweightBatchWhenIdleAndClearsOnlyAfter2xx() {
+        store.saveConfig(validConfig(hiddenPackages = setOf("com.hidden.app")))
+        store.addPendingMetadataPackages(listOf("com.hidden.app", "com.unhidden.app", "com.color.app"))
+
+        val sentBodies = mutableListOf<JSONObject>()
+        var nextStatus = 503
+        var throwIo = false
+        val coord = coordinator(
+            transport = WebhookTransport { req ->
+                sentBodies += JSONObject(String(req.body, Charsets.UTF_8))
+                if (throwIo) throw IOException("timeout")
+                WebhookResponse(nextStatus)
+            },
+            appMetadataResolver = AppMetadataResolver { pkgs, _, _, hidden ->
+                pkgs.associateWith { pkg ->
+                    AppMetadata(
+                        label = "Label:$pkg",
+                        hiddenByUser = pkg in hidden,
+                        accentColor = if (pkg == "com.color.app") "#00AAFF" else null
+                    )
+                }
+            }
+        )
+
+        // 1. 5xx retains pending metadata packages.
+        assertThat(coord.sync()).isInstanceOf(WebhookSyncOutcome.TransientFailure::class.java)
+        assertThat(store.loadPendingMetadataPackages())
+            .containsExactly("com.hidden.app", "com.unhidden.app", "com.color.app")
+
+        // 2. IOException retains pending metadata packages.
+        throwIo = true
+        assertThat(coord.sync()).isInstanceOf(WebhookSyncOutcome.TransientFailure::class.java)
+        assertThat(store.loadPendingMetadataPackages())
+            .containsExactly("com.hidden.app", "com.unhidden.app", "com.color.app")
+
+        // 3. 401 PermanentFailure retains pending metadata packages.
+        throwIo = false
+        nextStatus = 401
+        assertThat(coord.sync()).isInstanceOf(WebhookSyncOutcome.PermanentFailure::class.java)
+        assertThat(store.loadPendingMetadataPackages())
+            .containsExactly("com.hidden.app", "com.unhidden.app", "com.color.app")
+
+        // 4. 200 sends single metadata-only batch and clears pending queue.
+        nextStatus = 200
+        val okOutcome = coord.sync()
+        assertThat(okOutcome).isEqualTo(
+            WebhookSyncOutcome.Success(
+                intervalsSent = 0,
+                screenEventsSent = 0,
+                batchesSent = 1,
+                hasMore = false,
+                metadataPackagesSent = 3
+            )
+        )
+        assertThat(store.loadPendingMetadataPackages()).isEmpty()
+        assertThat(store.loadStatus().lastSyncStatus).contains("3 app metadata")
+
+        val body = sentBodies.last()
+        assertThat(body.getJSONArray("usageIntervals").length()).isEqualTo(0)
+        assertThat(body.getJSONArray("screenEvents").length()).isEqualTo(0)
+        val appMeta = body.getJSONObject("appMetadata")
+        assertThat(appMeta.getJSONObject("com.hidden.app").getBoolean("hiddenByUser")).isTrue()
+        assertThat(appMeta.getJSONObject("com.unhidden.app").getBoolean("hiddenByUser")).isFalse()
+        assertThat(appMeta.getJSONObject("com.color.app").getString("accentColor")).isEqualTo("#00AAFF")
+
+        // 5. Subsequent run sends zero requests.
+        val countBefore = sentBodies.size
+        assertThat(coord.sync()).isEqualTo(WebhookSyncOutcome.Success(0, 0, 0, false, 0))
+        assertThat(sentBodies).hasSize(countBefore)
+    }
+
+    @Test
+    fun pendingMetadataPiggybacksOnFirstIntervalBatchAndStrictlySkipsExcluded() {
+        // Case A: piggyback onto first batch with new intervals.
+        store.saveConfig(validConfig(hiddenPackages = setOf("com.old.hidden")))
+        store.addPendingMetadataPackages(listOf("com.old.hidden"))
+        db.getUsageIntervalDao().insertNonOverlapping(listOf(UsageInterval(100L, 200L, "com.new.app")))
+
+        val payloads = mutableListOf<String>()
+        val coord = coordinator(
+            transport = WebhookTransport { req ->
+                payloads += String(req.body, Charsets.UTF_8)
+                WebhookResponse(200)
+            },
+            appMetadataResolver = AppMetadataResolver { pkgs, _, _, hidden ->
+                pkgs.associateWith { AppMetadata(label = "Label:$it", hiddenByUser = it in hidden) }
+            }
+        )
+
+        val outcome = coord.sync()
+        assertThat(outcome).isEqualTo(WebhookSyncOutcome.Success(1, 0, 1, false, 1))
+        assertThat(payloads).hasSize(1)
+        val mergedJson = JSONObject(payloads[0])
+        assertThat(mergedJson.getJSONArray("usageIntervals").length()).isEqualTo(1)
+        assertThat(mergedJson.getJSONObject("appMetadata").has("com.new.app")).isTrue()
+        assertThat(mergedJson.getJSONObject("appMetadata").getJSONObject("com.old.hidden").getBoolean("hiddenByUser"))
+            .isTrue()
+        assertThat(store.loadPendingMetadataPackages()).isEmpty()
+
+        // Case B: only excluded package in pending queue -> zero network requests and purged.
+        store.saveConfig(validConfig(excludedPackages = setOf("com.secret.app")))
+        // Force it into prefs directly to simulate stale state before sync.
+        context.getSharedPreferences(WebhookConfigStore.PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putStringSet(WebhookConfigStore.PREF_PENDING_METADATA_PACKAGES, setOf("com.secret.app"))
+            .commit()
+        val beforeExcluded = payloads.size
+        assertThat(coord.sync()).isEqualTo(WebhookSyncOutcome.Success(0, 0, 0, false, 0))
+        assertThat(payloads).hasSize(beforeExcluded)
+        assertThat(store.loadPendingMetadataPackages()).isEmpty()
+
+        // Case C: includeAppMetadata=false sends no metadata-only batch when idle.
+        store.saveConfig(validConfig(includeAppMetadata = false))
+        store.addPendingMetadataPackages(listOf("com.hidden.app"))
+        assertThat(coord.sync()).isEqualTo(WebhookSyncOutcome.Success(0, 0, 0, false, 0))
+        assertThat(payloads).hasSize(beforeExcluded)
     }
 }
