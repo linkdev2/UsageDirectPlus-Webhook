@@ -35,11 +35,13 @@ The upstream projects intentionally omit network permissions for strict offline 
 | Guarantee | How It Is Enforced |
 | :--- | :--- |
 | **Opt-in by default** | Disabled on fresh installs; zero network traffic until you configure an endpoint and enable sync. |
-| **HTTPS only** | `android:usesCleartextTraffic="false"` in the manifest plus strict scheme checks in validation and transport. |
+| **HTTPS only in release** | `android:usesCleartextTraffic="false"` in `src/main/AndroidManifest.xml` plus strict scheme checks in validation and transport. `debug` builds allow local LAN/loopback `http://` only for testing (verified via `InetAddress`). |
 | **No redirect leaks** | `HttpURLConnection.instanceFollowRedirects` is `false` so signatures and tokens are never forwarded. |
-| **Backup exclusion** | Credentials live in `webhook_sync.xml`, excluded from Android Auto Backup and device-transfer backups. |
+| **Backup exclusion** | Credentials, app rules, and the icon hash cache live in `webhook_sync.xml`, excluded from Android Auto Backup and device-transfer backups. |
+| **Per-app privacy rules** | Exclude apps from ever leaving the device (`excludedPackages`) or flag them as `hiddenByUser` (`hiddenPackages`) so receivers handle them carefully. |
+| **Opaque device ID** | New setups generate a random `dev_<12 hex>` ID (no IMEI, serial, or `ANDROID_ID`). |
 | **Secret redaction** | Secrets are masked in UI inputs, omitted from logs/toasts/status strings, and redacted in `WebhookConfig.toString()`. |
-| **Zero idle requests** | Uses composite cursors in Room; if no new rows exist since the last sync, no HTTP call is made. |
+| **Zero idle requests** | Uses composite cursors in Room; if no new non-excluded rows exist since the last sync, no HTTP call is made. |
 
 ---
 
@@ -50,10 +52,29 @@ Each batch delivers up to `500` intervals and `500` screen events over `POST` wi
 ```json
 {
   "schemaVersion": 1,
-  "deviceId": "galaxy-s23",
+  "deviceId": "dev_9f3c2a1b4d5e",
   "sentAt": 1766960000000,
   "timezone": "America/Argentina/Buenos_Aires",
+  "deviceMeta": {
+    "manufacturer": "Google",
+    "model": "Pixel 8",
+    "androidVersion": "15",
+    "sdkInt": 35
+  },
   "appLabels": { "com.whatsapp": "WhatsApp" },
+  "appMetadata": {
+    "com.whatsapp": {
+      "label": "WhatsApp",
+      "isLauncher": false,
+      "hasLaunchIntent": true,
+      "isSystemApp": false,
+      "hiddenByUser": false,
+      "category": "social",
+      "accentColor": "#25D366",
+      "iconHash": "9f3c2a1b4d5e6f70",
+      "iconWebpBase64": "UklGR..."
+    }
+  },
   "usageIntervals": [
     { "beginTime": 1766950000000, "endTime": 1766950600000, "applicationId": "com.whatsapp" }
   ],
