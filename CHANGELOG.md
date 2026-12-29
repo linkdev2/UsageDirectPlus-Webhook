@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.10.0] - 2026-12-29
+
+### Added
+
+- add opt-in HTTPS webhook sync with HMAC and Bearer auth
+- harden ColorOS sync/export, halve codebase, and add strict tests
+
+### Changed
+
+- accept RUNNING state for scheduled periodic WorkManager tests
+
 ## [0.9.3] - 2026-10-15
 
 ### Fixed
