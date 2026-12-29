@@ -23,11 +23,12 @@ sealed class WebhookSyncOutcome {
 
 /**
  * Coordinates incremental, cursor-based delivery of `usageIntervals` and `screenEvents` to a
- * configured HTTPS webhook endpoint.
+ * configured HTTPS webhook endpoint (or local LAN HTTP in debug builds).
  *
  * Guarantees:
- * - Zero network requests when there are no new rows past the stored cursor.
- * - Cursors advance strictly after each acknowledged `2xx` batch.
+ * - Zero network requests when there are no new non-excluded rows past the stored cursor.
+ * - Cursors and acknowledged `iconHash` entries advance strictly after each `2xx` batch.
+ * - Excluded packages never leave the device while still advancing the cursor past them.
  * - Supports HMAC-SHA256 signing, Bearer token auth, or both simultaneously.
  * - Never logs or exposes credentials in status strings.
  */
@@ -37,6 +38,9 @@ class WebhookSyncCoordinator(
     private val configStore: WebhookConfigStore,
     private val transport: WebhookTransport,
     private val labelResolver: AppLabelResolver,
+    private val appMetadataResolver: AppMetadataResolver? = null,
+    private val deviceMetadataProvider: () -> DeviceMetadata = { DeviceMetadata.fromSystem() },
+    private val allowLocalHttp: Boolean = BuildConfig.DEBUG,
     private val clientVersion: String = BuildConfig.VERSION_NAME,
     private val clockMs: () -> Long = System::currentTimeMillis,
     private val zoneIdProvider: () -> ZoneId = ZoneId::systemDefault,
@@ -50,7 +54,7 @@ class WebhookSyncCoordinator(
             return WebhookSyncOutcome.Disabled
         }
 
-        val validation = config.validate()
+        val validation = config.validate(allowLocalHttp = allowLocalHttp)
         if (validation is WebhookConfig.ValidationResult.Invalid) {
             val message = "Failed: ${validation.reason}"
             configStore.recordPermanentFailure(message)
@@ -60,16 +64,25 @@ class WebhookSyncCoordinator(
         val endpointUrl = config.endpointUrl.trim()
         val hmacSecret = config.hmacSecret.trim()
         val bearerToken = config.bearerToken.trim()
-        val deviceId = config.effectiveDeviceId()
+        val deviceId = config.effectiveDeviceId(configStore.ensureDeviceId())
         val timezoneId = zoneIdProvider().id
+        val excludedPackages = config.excludedPackages
+        val effectiveHiddenPackages = config.hiddenPackages - excludedPackages
+        val includeAppMetadata = config.includeAppMetadata
+        val includeAppIcons = includeAppMetadata && config.includeAppIcons
+        val deviceMeta = if (includeAppMetadata) deviceMetadataProvider() else null
+        val syncedIconHashes = configStore.loadSyncedIconHashes(endpointUrl).toMutableMap()
 
         var cursor = configStore.loadCursor()
         var totalIntervalsSent = 0
         var totalScreenEventsSent = 0
         var batchesSent = 0
+        var pagesRead = 0
+        val maxPages = maxBatchesPerRun * MAX_PAGES_PER_BATCH_MULTIPLIER
 
-        for (batchIndex in 0 until maxBatchesPerRun) {
-            val intervals = intervalDao.getAfterCursor(
+        while (batchesSent < maxBatchesPerRun && pagesRead < maxPages) {
+            pagesRead++
+            val rawIntervals = intervalDao.getAfterCursor(
                 afterEndTime = cursor.intervalEndTime,
                 afterBeginTime = cursor.intervalBeginTime,
                 afterApplicationId = cursor.intervalAppId,
@@ -81,7 +94,7 @@ class WebhookSyncCoordinator(
                 limit = batchSize
             )
 
-            if (intervals.isEmpty() && screenEvents.isEmpty()) {
+            if (rawIntervals.isEmpty() && screenEvents.isEmpty()) {
                 if (batchesSent == 0) {
                     configStore.recordSuccess(clockMs(), "OK (up to date)")
                 }
@@ -93,26 +106,57 @@ class WebhookSyncCoordinator(
                 )
             }
 
+            val filteredIntervals = if (excludedPackages.isEmpty()) {
+                rawIntervals
+            } else {
+                rawIntervals.filterNot { it.applicationId in excludedPackages }
+            }
+
+            // If an entire batch only contained excluded intervals, advance cursor without hitting the network.
+            if (filteredIntervals.isEmpty() && screenEvents.isEmpty()) {
+                cursor = advanceCursor(cursor, rawIntervals, screenEvents)
+                configStore.saveCursor(cursor)
+                if (rawIntervals.size < batchSize && screenEvents.size < batchSize) {
+                    if (batchesSent == 0) {
+                        configStore.recordSuccess(clockMs(), "OK (up to date)")
+                    }
+                    return WebhookSyncOutcome.Success(
+                        intervalsSent = totalIntervalsSent,
+                        screenEventsSent = totalScreenEventsSent,
+                        batchesSent = batchesSent,
+                        hasMore = false
+                    )
+                }
+                continue
+            }
+
             val sentAtMs = clockMs()
             val timestampSeconds = sentAtMs / 1000L
-            val body = WebhookPayloadBuilder.buildJsonBytes(
+            val builtPayload = WebhookPayloadBuilder.buildPayload(
                 deviceId = deviceId,
                 sentAtMs = sentAtMs,
                 timezoneId = timezoneId,
-                intervals = intervals,
+                intervals = filteredIntervals,
                 screenEvents = screenEvents,
-                labelResolver = labelResolver
+                labelResolver = labelResolver,
+                deviceMeta = deviceMeta,
+                appMetadataResolver = appMetadataResolver,
+                includeAppMetadata = includeAppMetadata,
+                includeAppIcons = includeAppIcons,
+                knownIconHashes = syncedIconHashes,
+                excludedPackages = excludedPackages,
+                hiddenPackages = effectiveHiddenPackages
             )
             val headers = buildHeaders(
                 timestampSeconds = timestampSeconds,
-                body = body,
+                body = builtPayload.body,
                 deviceId = deviceId,
                 hmacSecret = hmacSecret,
                 bearerToken = bearerToken
             )
 
             val response = try {
-                transport.post(WebhookRequest(endpointUrl, body, headers))
+                transport.post(WebhookRequest(endpointUrl, builtPayload.body, headers))
             } catch (e: IOException) {
                 val reason = e.message?.ifBlank { null } ?: e.javaClass.simpleName
                 val failures = configStore.recordTransientFailure("Retry: $reason")
@@ -121,16 +165,21 @@ class WebhookSyncCoordinator(
 
             when {
                 response.statusCode in 200..299 -> {
-                    cursor = advanceCursor(cursor, intervals, screenEvents)
-                    totalIntervalsSent += intervals.size
+                    // Always advance cursor using rawIntervals so excluded rows never stall sync.
+                    cursor = advanceCursor(cursor, rawIntervals, screenEvents)
+                    totalIntervalsSent += filteredIntervals.size
                     totalScreenEventsSent += screenEvents.size
                     batchesSent++
                     configStore.saveCursor(cursor)
+                    if (builtPayload.sentIconHashes.isNotEmpty()) {
+                        syncedIconHashes.putAll(builtPayload.sentIconHashes)
+                        configStore.recordSyncedIconHashes(endpointUrl, builtPayload.sentIconHashes)
+                    }
                     configStore.recordSuccess(
                         sentAtMs,
                         "OK (+$totalIntervalsSent intervals, +$totalScreenEventsSent events)"
                     )
-                    if (intervals.size < batchSize && screenEvents.size < batchSize) {
+                    if (rawIntervals.size < batchSize && screenEvents.size < batchSize) {
                         return WebhookSyncOutcome.Success(
                             intervalsSent = totalIntervalsSent,
                             screenEventsSent = totalScreenEventsSent,
@@ -209,6 +258,7 @@ class WebhookSyncCoordinator(
     companion object {
         const val DEFAULT_BATCH_SIZE = 500
         const val DEFAULT_MAX_BATCHES_PER_RUN = 20
+        private const val MAX_PAGES_PER_BATCH_MULTIPLIER = 5
 
         const val HEADER_CONTENT_TYPE = "Content-Type"
         const val HEADER_TIMESTAMP = "X-Timestamp"

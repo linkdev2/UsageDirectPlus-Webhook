@@ -37,7 +37,8 @@ class WebhookSyncWorker(context: Context, params: WorkerParameters) : CoroutineW
             screenEventDao = db.getScreenEventDao(),
             configStore = WebhookConfigStore.of(ctx),
             transport = transportFactory(),
-            labelResolver = PackageManagerAppLabelResolver(ctx)
+            labelResolver = PackageManagerAppLabelResolver(ctx),
+            appMetadataResolver = PackageManagerAppMetadataResolver(ctx, db.getAppColorDao())
         )
 
         val forceRun = inputData.getBoolean(INPUT_FORCE_RUN, false)
