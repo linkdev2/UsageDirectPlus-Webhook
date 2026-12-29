@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.12.0] - 2026-12-29
+
+### Added
+
+- add custom interval input with presets and instant metadata flush
+- add instant metadata sync queue and custom minute intervals
+
+### Changed
+
+- document lightweight metadata batches and custom minute intervals
+- cover interval migration, fast chaining, and pending metadata sync
+
 ## [0.11.0] - 2026-12-29
 
 ### Added
