@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.11.0] - 2026-12-29
+
+### Added
+
+- add webhook metadata toggles, Device ID regeneration, and app rules dialog
+- enrich payload with deviceMeta, appMetadata, icons, and privacy rules
+- add opaque deviceId, icon hash cache, and debug-only local HTTP policy
+
+### Changed
+
+- document v0.11.0 metadata protocol, privacy rules, and debug local HTTP
+- cover opaque deviceId, metadata, privacy rules, icon cache, and local HTTP
+
 ## [0.10.0] - 2026-12-29
 
 ### Added
