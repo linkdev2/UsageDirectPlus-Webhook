@@ -20,13 +20,16 @@ import androidx.lifecycle.lifecycleScope
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import godau.fynn.usagedirectplus.BuildConfig
 import godau.fynn.usagedirectplus.R
 import godau.fynn.usagedirectplus.databinding.ActivityExportSettingsBinding
 import godau.fynn.usagedirectplus.persistence.DatabaseExportWorker
 import godau.fynn.usagedirectplus.persistence.HistoryDatabase
 import godau.fynn.usagedirectplus.persistence.UsageSyncWorker
+import godau.fynn.usagedirectplus.view.dialog.WebhookAppRulesDialog
 import godau.fynn.usagedirectplus.webhook.HttpsWebhookTransport
 import godau.fynn.usagedirectplus.webhook.PackageManagerAppLabelResolver
+import godau.fynn.usagedirectplus.webhook.PackageManagerAppMetadataResolver
 import godau.fynn.usagedirectplus.webhook.WebhookConfig
 import godau.fynn.usagedirectplus.webhook.WebhookConfigStore
 import godau.fynn.usagedirectplus.webhook.WebhookSyncCoordinator
@@ -43,6 +46,8 @@ class ExportSettingsActivity : AppCompatActivity() {
     private lateinit var prefs: SharedPreferences
     private lateinit var webhookStore: WebhookConfigStore
     private var isUpdatingWebhookToggle = false
+    private var excludedPackages: Set<String> = emptySet()
+    private var hiddenPackages: Set<String> = emptySet()
 
     private val pickDirectoryLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -184,18 +189,75 @@ class ExportSettingsActivity : AppCompatActivity() {
         binding.webhookIntervalSpinner.adapter = adapter
 
         val saved = webhookStore.loadConfig()
+        excludedPackages = saved.excludedPackages
+        hiddenPackages = saved.hiddenPackages
+
+        if (BuildConfig.DEBUG) {
+            binding.webhookUrlInputLayout.hint = getString(R.string.webhook_settings_url_hint_debug)
+            binding.webhookDebugHttpNotice.visibility = View.VISIBLE
+        } else {
+            binding.webhookDebugHttpNotice.visibility = View.GONE
+        }
+
         binding.webhookUrlInput.setText(saved.endpointUrl)
         binding.webhookHmacSecretInput.setText(saved.hmacSecret)
         binding.webhookBearerTokenInput.setText(saved.bearerToken)
-        binding.webhookDeviceIdInput.setText(saved.effectiveDeviceId())
+        binding.webhookDeviceIdInput.setText(saved.deviceId)
         WEBHOOK_INTERVAL_VALUES.indexOf(saved.intervalHours)
             .takeIf { it >= 0 }
             ?.let(binding.webhookIntervalSpinner::setSelection)
             ?: binding.webhookIntervalSpinner.setSelection(WEBHOOK_INTERVAL_VALUES.indexOf(WebhookConfigStore.DEFAULT_INTERVAL_HOURS))
 
+        binding.webhookIncludeMetadataSwitch.isChecked = saved.includeAppMetadata
+        binding.webhookIncludeIconsSwitch.isChecked = saved.includeAppIcons
+        updateWebhookIconsControlEnabled(saved.includeAppMetadata)
+        updateAppRulesButtonLabel()
+
         binding.webhookWifiOnlySwitch.isChecked = saved.wifiOnly
         binding.webhookToggle.isChecked = saved.enabled
         setWebhookScheduleControlsEnabled(saved.enabled)
+
+        binding.webhookRegenerateDeviceIdButton.setOnClickListener {
+            val performRegenerate = {
+                val freshId = webhookStore.regenerateDeviceId()
+                binding.webhookDeviceIdInput.setText(freshId)
+                Toast.makeText(this, R.string.webhook_settings_regenerate_done, Toast.LENGTH_SHORT).show()
+            }
+            if (webhookStore.hasSyncedHistory()) {
+                MaterialAlertDialogBuilder(this)
+                    .setTitle(R.string.webhook_settings_regenerate_title)
+                    .setMessage(R.string.webhook_settings_regenerate_message)
+                    .setPositiveButton(R.string.webhook_settings_regenerate_confirm) { _, _ -> performRegenerate() }
+                    .setNegativeButton(R.string.cancel, null)
+                    .show()
+            } else {
+                performRegenerate()
+            }
+        }
+
+        binding.webhookIncludeMetadataSwitch.setOnCheckedChangeListener { _, checked ->
+            updateWebhookIconsControlEnabled(checked)
+            webhookStore.saveConfig(readWebhookConfigFromInputs(enabled = binding.webhookToggle.isChecked))
+        }
+
+        binding.webhookIncludeIconsSwitch.setOnCheckedChangeListener { _, _ ->
+            webhookStore.saveConfig(readWebhookConfigFromInputs(enabled = binding.webhookToggle.isChecked))
+        }
+
+        binding.webhookAppRulesButton.setOnClickListener {
+            WebhookAppRulesDialog(
+                activity = this,
+                initialExcluded = excludedPackages,
+                initialHidden = hiddenPackages,
+                onSave = { newExcluded, newHidden ->
+                    excludedPackages = newExcluded
+                    hiddenPackages = newHidden
+                    updateAppRulesButtonLabel()
+                    webhookStore.saveConfig(readWebhookConfigFromInputs(enabled = binding.webhookToggle.isChecked))
+                    Toast.makeText(this, R.string.webhook_app_rules_saved, Toast.LENGTH_SHORT).show()
+                }
+            ).show()
+        }
 
         binding.webhookToggle.setOnCheckedChangeListener { _, checked ->
             if (isUpdatingWebhookToggle) return@setOnCheckedChangeListener
@@ -277,7 +339,11 @@ class ExportSettingsActivity : AppCompatActivity() {
                     screenEventDao = db.getScreenEventDao(),
                     configStore = webhookStore,
                     transport = HttpsWebhookTransport(),
-                    labelResolver = PackageManagerAppLabelResolver(this@ExportSettingsActivity)
+                    labelResolver = PackageManagerAppLabelResolver(this@ExportSettingsActivity),
+                    appMetadataResolver = PackageManagerAppMetadataResolver(
+                        this@ExportSettingsActivity,
+                        db.getAppColorDao()
+                    )
                 ).sync(ignoreEnabledFlag = true)
 
                 withContext(Dispatchers.Main) {
@@ -312,8 +378,32 @@ class ExportSettingsActivity : AppCompatActivity() {
             bearerToken = binding.webhookBearerTokenInput.text?.toString().orEmpty(),
             deviceId = binding.webhookDeviceIdInput.text?.toString().orEmpty(),
             intervalHours = WEBHOOK_INTERVAL_VALUES[position],
-            wifiOnly = binding.webhookWifiOnlySwitch.isChecked
+            wifiOnly = binding.webhookWifiOnlySwitch.isChecked,
+            includeAppMetadata = binding.webhookIncludeMetadataSwitch.isChecked,
+            includeAppIcons = binding.webhookIncludeIconsSwitch.isChecked,
+            excludedPackages = excludedPackages,
+            hiddenPackages = hiddenPackages
         )
+    }
+
+    private fun updateWebhookIconsControlEnabled(metadataEnabled: Boolean) {
+        binding.webhookIncludeIconsSwitch.isEnabled = metadataEnabled
+        val alpha = if (metadataEnabled) 1f else 0.5f
+        binding.webhookIncludeIconsSwitch.alpha = alpha
+        binding.webhookIncludeIconsSubtitle.alpha = alpha
+    }
+
+    private fun updateAppRulesButtonLabel() {
+        val totalRules = excludedPackages.size + hiddenPackages.size
+        binding.webhookAppRulesButton.text = if (totalRules > 0) {
+            getString(
+                R.string.webhook_settings_app_rules_counts,
+                excludedPackages.size,
+                hiddenPackages.size
+            )
+        } else {
+            getString(R.string.webhook_settings_app_rules)
+        }
     }
 
     private fun setWebhookScheduleControlsEnabled(enabled: Boolean) {
