@@ -31,6 +31,9 @@ import godau.fynn.usagedirectplus.persistence.AppColor
 import godau.fynn.usagedirectplus.persistence.HistoryDatabase
 import godau.fynn.usagedirectplus.persistence.TimeAppColor
 import godau.fynn.usagedirectplus.thread.AppInfoCache
+import godau.fynn.usagedirectplus.webhook.WebhookConfig
+import godau.fynn.usagedirectplus.webhook.WebhookConfigStore
+import godau.fynn.usagedirectplus.webhook.WebhookSyncWorker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -58,6 +61,10 @@ class ColorActivity : AppCompatActivity() {
                     override fun getDragDirs(rv: RecyclerView, vh: RecyclerView.ViewHolder) =
                         if ((vh as? ColorAdapter.ViewHolder)?.item?.appColor == null) 0 else super.getDragDirs(rv, vh)
                     override fun isLongPressDragEnabled() = false
+                    override fun clearView(rv: RecyclerView, vh: RecyclerView.ViewHolder) {
+                        super.clearView(rv, vh)
+                        (rv.adapter as? ColorAdapter)?.onDragFinished()
+                    }
                 })
                 touchHelper.attachToRecyclerView(binding.recyclerview)
                 binding.recyclerview.adapter = ColorAdapter(this@ColorActivity, lifecycleScope, timeAppColors.toMutableList(), touchHelper)
@@ -86,6 +93,8 @@ internal class ColorAdapter(
     private val touchHelper: ItemTouchHelper
 ) : RecyclerView.Adapter<ColorAdapter.ViewHolder>() {
 
+    private val pendingDragPackages = LinkedHashSet<String>()
+
     override fun getItemCount(): Int = content.size
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int) =
@@ -111,11 +120,24 @@ internal class ColorAdapter(
 
     fun onMove(from: Int, to: Int): Boolean {
         if (from !in content.indices || to !in content.indices || (to > 1 && content[to].appColor == null)) return false
+        pendingDragPackages.add(content[from].applicationId)
+        pendingDragPackages.add(content[to].applicationId)
         if (to > from) Collections.rotate(content.subList(from, to + 1), -1)
         else Collections.rotate(content.subList(to, from + 1), 1)
         notifyItemMoved(from, to)
         persistColors()
         return true
+    }
+
+    fun onDragFinished() {
+        if (pendingDragPackages.isEmpty()) return
+        val changed = pendingDragPackages.toList()
+        pendingDragPackages.clear()
+        val snapshot = setPriorities()
+        scope.launch(Dispatchers.IO) {
+            HistoryDatabase.get(context).getAppColorDao().updateExclusive(snapshot)
+            enqueueColorMetadataSync(changed)
+        }
     }
 
     internal fun setPriorities(): Array<AppColor> {
@@ -130,14 +152,43 @@ internal class ColorAdapter(
         scope.launch(Dispatchers.IO) { HistoryDatabase.get(context).getAppColorDao().updateExclusive(snapshot) }
     }
 
-    private fun moveToFirstUncolored(item: TimeAppColor) {
+    private fun enqueueColorMetadataSync(packages: Collection<String>) {
+        if (packages.isEmpty()) return
+        val webhookStore = WebhookConfigStore.of(context)
+        val config = webhookStore.loadConfig()
+        val nonExcluded = packages.filterNot { it in config.excludedPackages }
+        if (nonExcluded.isEmpty()) return
+        webhookStore.addPendingMetadataPackages(nonExcluded)
+        if (config.enabled &&
+            config.includeAppMetadata &&
+            config.validate() is WebhookConfig.ValidationResult.Valid
+        ) {
+            WebhookSyncWorker.enqueueMetadataSync(context)
+        }
+    }
+
+    private fun moveToFirstUncolored(
+        item: TimeAppColor,
+        changedPackage: String? = null,
+        deleteColor: AppColor? = null
+    ) {
         val oldPos = content.indexOf(item)
         if (oldPos < 0) return
         content.removeAt(oldPos)
         val targetPos = content.indexOfFirst { it.appColor == null }.let { if (it < 0) content.size else it }
         content.add(targetPos, item)
         notifyItemMoved(oldPos, targetPos)
-        persistColors()
+        val snapshot = setPriorities()
+        scope.launch(Dispatchers.IO) {
+            val dao = HistoryDatabase.get(context).getAppColorDao()
+            dao.updateExclusive(snapshot)
+            if (deleteColor != null) {
+                dao.delete(deleteColor)
+            }
+            if (changedPackage != null) {
+                enqueueColorMetadataSync(listOf(changedPackage))
+            }
+        }
     }
 
     inner class ViewHolder(val binding: RowColorBinding) : RecyclerView.ViewHolder(binding.root) {
@@ -153,15 +204,16 @@ internal class ColorAdapter(
                     onColorSet = { updated ->
                         binding.colorDisplay.setBackgroundColor(updated.appColor!!.color)
                         binding.dragHandle.visibility = View.VISIBLE
-                        moveToFirstUncolored(updated)
+                        moveToFirstUncolored(updated, changedPackage = updated.applicationId)
                     },
                     onColorRemoved = { removed ->
                         binding.colorDisplay.background = ContextCompat.getDrawable(itemView.context, R.drawable.custom_light_square)
                         binding.dragHandle.visibility = View.INVISIBLE
-                        moveToFirstUncolored(item)
-                        if (removed != null) {
-                            scope.launch(Dispatchers.IO) { HistoryDatabase.get(itemView.context).getAppColorDao().delete(removed) }
-                        }
+                        moveToFirstUncolored(
+                            item,
+                            changedPackage = if (removed != null) item.applicationId else null,
+                            deleteColor = removed
+                        )
                     }
                 )
             }

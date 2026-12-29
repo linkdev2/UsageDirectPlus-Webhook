@@ -8,6 +8,8 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.text.Editable
+import android.text.TextWatcher
 import android.text.format.DateUtils
 import android.view.View
 import android.widget.AdapterView
@@ -183,10 +185,17 @@ class ExportSettingsActivity : AppCompatActivity() {
     }
 
     private fun setupWebhookControls() {
-        val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, WEBHOOK_INTERVAL_LABELS).apply {
+        val unitAdapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_item,
+            arrayOf(
+                getString(R.string.webhook_interval_unit_minutes),
+                getString(R.string.webhook_interval_unit_hours)
+            )
+        ).apply {
             setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
         }
-        binding.webhookIntervalSpinner.adapter = adapter
+        binding.webhookIntervalUnitSpinner.adapter = unitAdapter
 
         val saved = webhookStore.loadConfig()
         excludedPackages = saved.excludedPackages
@@ -203,10 +212,7 @@ class ExportSettingsActivity : AppCompatActivity() {
         binding.webhookHmacSecretInput.setText(saved.hmacSecret)
         binding.webhookBearerTokenInput.setText(saved.bearerToken)
         binding.webhookDeviceIdInput.setText(saved.deviceId)
-        WEBHOOK_INTERVAL_VALUES.indexOf(saved.intervalHours)
-            .takeIf { it >= 0 }
-            ?.let(binding.webhookIntervalSpinner::setSelection)
-            ?: binding.webhookIntervalSpinner.setSelection(WEBHOOK_INTERVAL_VALUES.indexOf(WebhookConfigStore.DEFAULT_INTERVAL_HOURS))
+        applyIntervalToInputs(saved.intervalMinutes)
 
         binding.webhookIncludeMetadataSwitch.isChecked = saved.includeAppMetadata
         binding.webhookIncludeIconsSwitch.isChecked = saved.includeAppIcons
@@ -216,6 +222,28 @@ class ExportSettingsActivity : AppCompatActivity() {
         binding.webhookWifiOnlySwitch.isChecked = saved.wifiOnly
         binding.webhookToggle.isChecked = saved.enabled
         setWebhookScheduleControlsEnabled(saved.enabled)
+
+        binding.webhookIntervalValueInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                updateShortIntervalWarning()
+            }
+        })
+        binding.webhookIntervalUnitSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                updateShortIntervalWarning()
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+
+        binding.webhookPreset1m.setOnClickListener { setIntervalInput(1L, INTERVAL_UNIT_MINUTES) }
+        binding.webhookPreset15m.setOnClickListener { setIntervalInput(15L, INTERVAL_UNIT_MINUTES) }
+        binding.webhookPreset1h.setOnClickListener { setIntervalInput(1L, INTERVAL_UNIT_HOURS) }
+        binding.webhookPreset6h.setOnClickListener { setIntervalInput(6L, INTERVAL_UNIT_HOURS) }
+        binding.webhookPreset12h.setOnClickListener { setIntervalInput(12L, INTERVAL_UNIT_HOURS) }
+        binding.webhookPreset24h.setOnClickListener { setIntervalInput(24L, INTERVAL_UNIT_HOURS) }
 
         binding.webhookRegenerateDeviceIdButton.setOnClickListener {
             val performRegenerate = {
@@ -237,11 +265,11 @@ class ExportSettingsActivity : AppCompatActivity() {
 
         binding.webhookIncludeMetadataSwitch.setOnCheckedChangeListener { _, checked ->
             updateWebhookIconsControlEnabled(checked)
-            webhookStore.saveConfig(readWebhookConfigFromInputs(enabled = binding.webhookToggle.isChecked))
+            webhookStore.saveConfig(readWebhookConfigForAutoSave(enabled = binding.webhookToggle.isChecked))
         }
 
         binding.webhookIncludeIconsSwitch.setOnCheckedChangeListener { _, _ ->
-            webhookStore.saveConfig(readWebhookConfigFromInputs(enabled = binding.webhookToggle.isChecked))
+            webhookStore.saveConfig(readWebhookConfigForAutoSave(enabled = binding.webhookToggle.isChecked))
         }
 
         binding.webhookAppRulesButton.setOnClickListener {
@@ -250,10 +278,25 @@ class ExportSettingsActivity : AppCompatActivity() {
                 initialExcluded = excludedPackages,
                 initialHidden = hiddenPackages,
                 onSave = { newExcluded, newHidden ->
+                    val hiddenDiff = WebhookConfigStore.computeHiddenMetadataDiff(
+                        oldHidden = hiddenPackages,
+                        newHidden = newHidden,
+                        excludedPackages = newExcluded
+                    )
                     excludedPackages = newExcluded
                     hiddenPackages = newHidden
                     updateAppRulesButtonLabel()
-                    webhookStore.saveConfig(readWebhookConfigFromInputs(enabled = binding.webhookToggle.isChecked))
+                    val updatedConfig = readWebhookConfigForAutoSave(enabled = binding.webhookToggle.isChecked)
+                    webhookStore.saveConfig(updatedConfig)
+                    if (hiddenDiff.isNotEmpty()) {
+                        webhookStore.addPendingMetadataPackages(hiddenDiff)
+                        if (updatedConfig.enabled &&
+                            updatedConfig.includeAppMetadata &&
+                            updatedConfig.validate() is WebhookConfig.ValidationResult.Valid
+                        ) {
+                            WebhookSyncWorker.enqueueMetadataSync(this)
+                        }
+                    }
                     Toast.makeText(this, R.string.webhook_app_rules_saved, Toast.LENGTH_SHORT).show()
                 }
             ).show()
@@ -273,37 +316,29 @@ class ExportSettingsActivity : AppCompatActivity() {
                 }
                 webhookStore.saveConfig(candidate)
                 setWebhookScheduleControlsEnabled(true)
-                WebhookSyncWorker.schedule(this, candidate.intervalHours, candidate.wifiOnly)
+                WebhookSyncWorker.schedule(this, candidate.intervalMinutes, candidate.wifiOnly)
                 Toast.makeText(this, R.string.webhook_settings_saved, Toast.LENGTH_SHORT).show()
             } else {
-                webhookStore.saveConfig(readWebhookConfigFromInputs(enabled = false))
+                webhookStore.saveConfig(readWebhookConfigForAutoSave(enabled = false))
                 setWebhookScheduleControlsEnabled(false)
                 WebhookSyncWorker.cancel(this)
             }
         }
 
-        binding.webhookIntervalSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                val current = readWebhookConfigFromInputs(enabled = binding.webhookToggle.isChecked)
-                webhookStore.saveConfig(current)
-                if (current.enabled && current.validate() is WebhookConfig.ValidationResult.Valid) {
-                    WebhookSyncWorker.schedule(this@ExportSettingsActivity, current.intervalHours, current.wifiOnly)
-                }
-            }
-
-            override fun onNothingSelected(parent: AdapterView<*>?) {}
-        }
-
         binding.webhookWifiOnlySwitch.setOnCheckedChangeListener { _, _ ->
-            val current = readWebhookConfigFromInputs(enabled = binding.webhookToggle.isChecked)
+            val current = readWebhookConfigForAutoSave(enabled = binding.webhookToggle.isChecked)
             webhookStore.saveConfig(current)
             if (current.enabled && current.validate() is WebhookConfig.ValidationResult.Valid) {
-                WebhookSyncWorker.schedule(this, current.intervalHours, current.wifiOnly)
+                WebhookSyncWorker.schedule(this, current.intervalMinutes, current.wifiOnly)
             }
         }
 
         binding.webhookSaveButton.setOnClickListener {
             val candidate = readWebhookConfigFromInputs(enabled = binding.webhookToggle.isChecked)
+            if (candidate.intervalMinutes !in WebhookConfigStore.MIN_INTERVAL_MINUTES..WebhookConfigStore.MAX_INTERVAL_MINUTES) {
+                Toast.makeText(this, R.string.webhook_settings_interval_invalid, Toast.LENGTH_LONG).show()
+                return@setOnClickListener
+            }
             if (candidate.enabled) {
                 val validation = candidate.validate()
                 if (validation is WebhookConfig.ValidationResult.Invalid) {
@@ -311,7 +346,7 @@ class ExportSettingsActivity : AppCompatActivity() {
                     return@setOnClickListener
                 }
                 webhookStore.saveConfig(candidate)
-                WebhookSyncWorker.schedule(this, candidate.intervalHours, candidate.wifiOnly)
+                WebhookSyncWorker.schedule(this, candidate.intervalMinutes, candidate.wifiOnly)
             } else {
                 webhookStore.saveConfig(candidate)
             }
@@ -368,22 +403,64 @@ class ExportSettingsActivity : AppCompatActivity() {
         }
     }
 
-    private fun readWebhookConfigFromInputs(enabled: Boolean): WebhookConfig {
-        val position = binding.webhookIntervalSpinner.selectedItemPosition
-            .coerceIn(0, WEBHOOK_INTERVAL_VALUES.lastIndex)
-        return WebhookConfig(
-            enabled = enabled,
-            endpointUrl = binding.webhookUrlInput.text?.toString().orEmpty(),
-            hmacSecret = binding.webhookHmacSecretInput.text?.toString().orEmpty(),
-            bearerToken = binding.webhookBearerTokenInput.text?.toString().orEmpty(),
-            deviceId = binding.webhookDeviceIdInput.text?.toString().orEmpty(),
-            intervalHours = WEBHOOK_INTERVAL_VALUES[position],
-            wifiOnly = binding.webhookWifiOnlySwitch.isChecked,
-            includeAppMetadata = binding.webhookIncludeMetadataSwitch.isChecked,
-            includeAppIcons = binding.webhookIncludeIconsSwitch.isChecked,
-            excludedPackages = excludedPackages,
-            hiddenPackages = hiddenPackages
-        )
+    private fun applyIntervalToInputs(intervalMinutes: Long) {
+        if (intervalMinutes >= 60L && intervalMinutes % 60L == 0L) {
+            setIntervalInput(intervalMinutes / 60L, INTERVAL_UNIT_HOURS)
+        } else {
+            setIntervalInput(intervalMinutes, INTERVAL_UNIT_MINUTES)
+        }
+    }
+
+    private fun setIntervalInput(value: Long, unitPosition: Int) {
+        binding.webhookIntervalValueInput.setText(value.toString())
+        binding.webhookIntervalUnitSpinner.setSelection(unitPosition)
+        updateShortIntervalWarning()
+    }
+
+    private fun parseWebhookIntervalMinutes(): Long {
+        val raw = binding.webhookIntervalValueInput.text?.toString()?.trim().orEmpty()
+        val value = raw.toLongOrNull() ?: return -1L
+        if (value <= 0L) return -1L
+        val isHours = binding.webhookIntervalUnitSpinner.selectedItemPosition == INTERVAL_UNIT_HOURS
+        return if (isHours) {
+            if (value > Long.MAX_VALUE / 60L) -1L else value * 60L
+        } else {
+            value
+        }
+    }
+
+    private fun updateShortIntervalWarning() {
+        val minutes = parseWebhookIntervalMinutes()
+        binding.webhookShortIntervalWarning.visibility =
+            if (minutes in WebhookConfigStore.MIN_INTERVAL_MINUTES until WebhookConfigStore.MIN_PERIODIC_INTERVAL_MINUTES) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
+    }
+
+    private fun readWebhookConfigFromInputs(enabled: Boolean): WebhookConfig = WebhookConfig(
+        enabled = enabled,
+        endpointUrl = binding.webhookUrlInput.text?.toString().orEmpty(),
+        hmacSecret = binding.webhookHmacSecretInput.text?.toString().orEmpty(),
+        bearerToken = binding.webhookBearerTokenInput.text?.toString().orEmpty(),
+        deviceId = binding.webhookDeviceIdInput.text?.toString().orEmpty(),
+        intervalMinutes = parseWebhookIntervalMinutes(),
+        wifiOnly = binding.webhookWifiOnlySwitch.isChecked,
+        includeAppMetadata = binding.webhookIncludeMetadataSwitch.isChecked,
+        includeAppIcons = binding.webhookIncludeIconsSwitch.isChecked,
+        excludedPackages = excludedPackages,
+        hiddenPackages = hiddenPackages
+    )
+
+    private fun readWebhookConfigForAutoSave(enabled: Boolean): WebhookConfig {
+        val parsed = parseWebhookIntervalMinutes()
+        val effectiveMinutes = if (parsed in WebhookConfigStore.MIN_INTERVAL_MINUTES..WebhookConfigStore.MAX_INTERVAL_MINUTES) {
+            parsed
+        } else {
+            webhookStore.loadConfig().intervalMinutes
+        }
+        return readWebhookConfigFromInputs(enabled).copy(intervalMinutes = effectiveMinutes)
     }
 
     private fun updateWebhookIconsControlEnabled(metadataEnabled: Boolean) {
@@ -407,7 +484,6 @@ class ExportSettingsActivity : AppCompatActivity() {
     }
 
     private fun setWebhookScheduleControlsEnabled(enabled: Boolean) {
-        binding.webhookIntervalSpinner.isEnabled = enabled
         binding.webhookWifiOnlySwitch.isEnabled = enabled
     }
 
@@ -415,6 +491,8 @@ class ExportSettingsActivity : AppCompatActivity() {
         val message = when (outcome) {
             is WebhookSyncOutcome.Success -> when {
                 outcome.batchesSent == 0 -> getString(R.string.webhook_settings_sync_up_to_date)
+                outcome.intervalsSent == 0 && outcome.screenEventsSent == 0 && outcome.metadataPackagesSent > 0 ->
+                    getString(R.string.webhook_settings_sync_metadata_success, outcome.metadataPackagesSent)
                 outcome.hasMore -> getString(
                     R.string.webhook_settings_sync_success_more,
                     outcome.intervalsSent,
@@ -494,7 +572,7 @@ class ExportSettingsActivity : AppCompatActivity() {
     companion object {
         private val INTERVAL_VALUES = longArrayOf(6, 12, 24, 48, 168)
         private val INTERVAL_LABELS = arrayOf("6 hours", "12 hours", "24 hours", "48 hours", "7 days")
-        private val WEBHOOK_INTERVAL_VALUES = WebhookConfigStore.SUPPORTED_INTERVAL_HOURS
-        private val WEBHOOK_INTERVAL_LABELS = arrayOf("6 hours", "12 hours", "24 hours", "48 hours")
+        private const val INTERVAL_UNIT_MINUTES = 0
+        private const val INTERVAL_UNIT_HOURS = 1
     }
 }

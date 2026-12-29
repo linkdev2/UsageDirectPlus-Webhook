@@ -115,6 +115,17 @@
     <string name="webhook_app_rules_saved">App rules updated</string>
     <string name="webhook_settings_enable">Enable periodic webhook sync</string>
     <string name="webhook_settings_interval">Webhook sync interval</string>
+    <string name="webhook_settings_interval_value_hint">Interval</string>
+    <string name="webhook_interval_unit_minutes">min</string>
+    <string name="webhook_interval_unit_hours">hours</string>
+    <string name="webhook_interval_preset_1m">1m</string>
+    <string name="webhook_interval_preset_15m">15m</string>
+    <string name="webhook_interval_preset_1h">1h</string>
+    <string name="webhook_interval_preset_6h">6h</string>
+    <string name="webhook_interval_preset_12h">12h</string>
+    <string name="webhook_interval_preset_24h">24h</string>
+    <string name="webhook_settings_short_interval_warning">Intervals under 15 minutes use chained background jobs, may use more battery, and can be delayed by Android Doze unless battery optimization is disabled.</string>
+    <string name="webhook_settings_interval_invalid">Sync interval must be between 1 minute and 7 days</string>
     <string name="webhook_settings_wifi_only">Wi-Fi only (unmetered network)</string>
     <string name="webhook_settings_save">Save</string>
     <string name="webhook_settings_sync_now">Sync webhook now</string>
@@ -123,6 +134,7 @@
     <string name="webhook_settings_sync_up_to_date">Webhook is already up to date</string>
     <string name="webhook_settings_sync_success">Sent %1$d intervals and %2$d screen events</string>
     <string name="webhook_settings_sync_success_more">Sent %1$d intervals and %2$d events (more pending)</string>
+    <string name="webhook_settings_sync_metadata_success">Synced metadata for %1$d app(s)</string>
     <string name="webhook_settings_sync_failed">Webhook sync failed: %1$s</string>
     <string name="webhook_settings_reset_title">Reset webhook sync cursor?</string>
     <string name="webhook_settings_reset_message">The next sync will re-upload all stored usageIntervals and screenEvents from the beginning. Use this only if your server database was recreated or accepts idempotent upserts.</string>
