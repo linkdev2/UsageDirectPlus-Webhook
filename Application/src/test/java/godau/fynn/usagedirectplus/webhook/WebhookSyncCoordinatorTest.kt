@@ -45,29 +45,43 @@ class WebhookSyncCoordinatorTest {
     private fun validConfig(
         enabled: Boolean = true,
         hmacSecret: String = "my-hmac-secret",
-        bearerToken: String = ""
+        bearerToken: String = "",
+        endpointUrl: String = "https://example.com/webhook/ingest",
+        includeAppMetadata: Boolean = true,
+        includeAppIcons: Boolean = true,
+        excludedPackages: Set<String> = emptySet(),
+        hiddenPackages: Set<String> = emptySet()
     ) = WebhookConfig(
         enabled = enabled,
-        endpointUrl = "https://example.com/api/mobile-usage/ingest",
+        endpointUrl = endpointUrl,
         hmacSecret = hmacSecret,
         bearerToken = bearerToken,
-        deviceId = "galaxy-test",
+        deviceId = "dev_112233445566",
         intervalHours = 12L,
-        wifiOnly = false
+        wifiOnly = false,
+        includeAppMetadata = includeAppMetadata,
+        includeAppIcons = includeAppIcons,
+        excludedPackages = excludedPackages,
+        hiddenPackages = hiddenPackages
     )
 
     private fun coordinator(
         transport: WebhookTransport,
         clockMs: () -> Long = { 1_700_000_000_000L },
         batchSize: Int = 500,
-        maxBatchesPerRun: Int = 20
+        maxBatchesPerRun: Int = 20,
+        appMetadataResolver: AppMetadataResolver? = null,
+        allowLocalHttp: Boolean = false
     ) = WebhookSyncCoordinator(
         intervalDao = db.getUsageIntervalDao(),
         screenEventDao = db.getScreenEventDao(),
         configStore = store,
         transport = transport,
         labelResolver = AppLabelResolver { pkg -> "Label:$pkg" },
-        clientVersion = "0.9.3",
+        appMetadataResolver = appMetadataResolver,
+        deviceMetadataProvider = { DeviceMetadata("Google", "Pixel 8", "15", 35) },
+        allowLocalHttp = allowLocalHttp,
+        clientVersion = "0.11.0",
         clockMs = clockMs,
         zoneIdProvider = { ZoneOffset.UTC },
         batchSize = batchSize,
@@ -168,8 +182,8 @@ class WebhookSyncCoordinatorTest {
             .isEqualTo(HmacSigner.sign("secret-only", 1_700_000_000L, captured.body))
         assertThat(captured.headers).doesNotContainKey(WebhookSyncCoordinator.HEADER_AUTHORIZATION)
         assertThat(captured.headers[WebhookSyncCoordinator.HEADER_TIMESTAMP]).isEqualTo("1700000000")
-        assertThat(captured.headers[WebhookSyncCoordinator.HEADER_DEVICE_ID]).isEqualTo("galaxy-test")
-        assertThat(captured.headers[WebhookSyncCoordinator.HEADER_CLIENT_VERSION]).isEqualTo("0.9.3")
+        assertThat(captured.headers[WebhookSyncCoordinator.HEADER_DEVICE_ID]).isEqualTo("dev_112233445566")
+        assertThat(captured.headers[WebhookSyncCoordinator.HEADER_CLIENT_VERSION]).isEqualTo("0.11.0")
 
         // 2. Bearer only
         store.resetCursor()
@@ -185,6 +199,180 @@ class WebhookSyncCoordinatorTest {
         assertThat(captured.headers[WebhookSyncCoordinator.HEADER_SIGNATURE])
             .isEqualTo(HmacSigner.sign("both-secret", 1_700_000_000L, captured.body))
         assertThat(captured.headers[WebhookSyncCoordinator.HEADER_AUTHORIZATION]).isEqualTo("Bearer both-bearer")
+    }
+
+    @Test
+    fun excludedPackagesAreNeverSentAndCursorAdvancesAcrossExcludedBatches() {
+        store.saveConfig(
+            validConfig(
+                excludedPackages = setOf("com.excluded.one", "com.excluded.two"),
+                hiddenPackages = setOf("com.excluded.one", "com.hidden.app")
+            )
+        )
+        db.getUsageIntervalDao().insertNonOverlapping(
+            listOf(
+                // Batch 1 (batchSize=2): 100% excluded
+                UsageInterval(100L, 200L, "com.excluded.one"),
+                UsageInterval(210L, 300L, "com.excluded.two"),
+                // Batch 2 (batchSize=2): mixed excluded + hidden
+                UsageInterval(310L, 400L, "com.excluded.one"),
+                UsageInterval(410L, 500L, "com.hidden.app"),
+                // Batch 3: 100% excluded tail
+                UsageInterval(510L, 600L, "com.excluded.two")
+            )
+        )
+
+        val capturedPayloads = mutableListOf<String>()
+        val coord = coordinator(
+            transport = WebhookTransport { req ->
+                capturedPayloads += String(req.body, Charsets.UTF_8)
+                WebhookResponse(200)
+            },
+            batchSize = 2,
+            appMetadataResolver = AppMetadataResolver { pkgs, _, _, hidden ->
+                pkgs.associateWith { pkg ->
+                    AppMetadata(label = "Label:$pkg", hiddenByUser = pkg in hidden)
+                }
+            }
+        )
+
+        val outcome = coord.sync()
+        assertThat(outcome).isEqualTo(WebhookSyncOutcome.Success(1, 0, 1, false))
+        assertThat(capturedPayloads).hasSize(1)
+        assertThat(capturedPayloads[0]).doesNotContain("com.excluded.one")
+        assertThat(capturedPayloads[0]).doesNotContain("com.excluded.two")
+
+        val json = JSONObject(capturedPayloads[0])
+        assertThat(json.getJSONObject("appMetadata").getJSONObject("com.hidden.app").getBoolean("hiddenByUser"))
+            .isTrue()
+        // Cursor must have advanced all the way past the trailing excluded row.
+        assertThat(store.loadCursor().intervalEndTime).isEqualTo(600L)
+        assertThat(store.loadCursor().intervalAppId).isEqualTo("com.excluded.two")
+
+        // Next run sends zero requests.
+        assertThat(coord.sync()).isEqualTo(WebhookSyncOutcome.Success(0, 0, 0, false))
+        assertThat(capturedPayloads).hasSize(1)
+    }
+
+    @Test
+    fun singleExcludedOnlyBatchAdvancesCursorWithZeroNetworkRequests() {
+        store.saveConfig(validConfig(excludedPackages = setOf("com.secret.app")))
+        db.getUsageIntervalDao().insertNonOverlapping(
+            listOf(UsageInterval(100L, 250L, "com.secret.app"))
+        )
+
+        var requests = 0
+        val outcome = coordinator(WebhookTransport {
+            requests++
+            WebhookResponse(200)
+        }).sync()
+
+        assertThat(outcome).isEqualTo(WebhookSyncOutcome.Success(0, 0, 0, false))
+        assertThat(requests).isEqualTo(0)
+        assertThat(store.loadCursor().intervalEndTime).isEqualTo(250L)
+        assertThat(store.loadStatus().lastSyncStatus).contains("up to date")
+    }
+
+    @Test
+    fun iconHashCacheCommitsOnlyOn2xxAndInvalidatesOnUrlChangeOrReset() {
+        val urlA = "https://a.example.com/ingest"
+        val urlB = "https://b.example.com/ingest"
+        store.saveConfig(validConfig(endpointUrl = urlA))
+        db.getUsageIntervalDao().insertNonOverlapping(listOf(UsageInterval(100L, 200L, "com.chat")))
+
+        var currentHash = "aaaa1111bbbb2222"
+        val resolver = AppMetadataResolver { pkgs, includeIcons, knownHashes, _ ->
+            pkgs.associateWith { pkg ->
+                AppMetadata(
+                    label = "Chat",
+                    category = "social",
+                    iconHash = if (includeIcons) currentHash else null,
+                    iconWebpBase64 = if (includeIcons && knownHashes[pkg] != currentHash) "UklGR-$currentHash" else null
+                )
+            }
+        }
+
+        val sentBodies = mutableListOf<JSONObject>()
+        var nextStatus = 503
+        val coord = coordinator(
+            transport = WebhookTransport { req ->
+                sentBodies += JSONObject(String(req.body, Charsets.UTF_8))
+                WebhookResponse(nextStatus)
+            },
+            appMetadataResolver = resolver
+        )
+
+        // 1. 5xx failure must NOT cache iconHash.
+        val failOutcome = coord.sync()
+        assertThat(failOutcome).isInstanceOf(WebhookSyncOutcome.TransientFailure::class.java)
+        assertThat(store.loadSyncedIconHashes(urlA)).isEmpty()
+        assertThat(sentBodies.last().getJSONObject("appMetadata").getJSONObject("com.chat").has("iconWebpBase64"))
+            .isTrue()
+
+        // 2. 2xx commits iconHash for urlA.
+        nextStatus = 200
+        assertThat(coord.sync()).isEqualTo(WebhookSyncOutcome.Success(1, 0, 1, false))
+        assertThat(store.loadSyncedIconHashes(urlA)).containsEntry("com.chat", "aaaa1111bbbb2222")
+
+        // 3. New interval with SAME iconHash omits iconWebpBase64.
+        db.getUsageIntervalDao().insertNonOverlapping(listOf(UsageInterval(300L, 400L, "com.chat")))
+        assertThat(coord.sync()).isEqualTo(WebhookSyncOutcome.Success(1, 0, 1, false))
+        val secondMeta = sentBodies.last().getJSONObject("appMetadata").getJSONObject("com.chat")
+        assertThat(secondMeta.getString("iconHash")).isEqualTo("aaaa1111bbbb2222")
+        assertThat(secondMeta.has("iconWebpBase64")).isFalse()
+
+        // 4. Icon hash CHANGE triggers re-sending iconWebpBase64.
+        currentHash = "cccc3333dddd4444"
+        db.getUsageIntervalDao().insertNonOverlapping(listOf(UsageInterval(500L, 600L, "com.chat")))
+        assertThat(coord.sync()).isEqualTo(WebhookSyncOutcome.Success(1, 0, 1, false))
+        val thirdMeta = sentBodies.last().getJSONObject("appMetadata").getJSONObject("com.chat")
+        assertThat(thirdMeta.getString("iconWebpBase64")).isEqualTo("UklGR-cccc3333dddd4444")
+        assertThat(store.loadSyncedIconHashes(urlA)).containsEntry("com.chat", "cccc3333dddd4444")
+
+        // 5. Changing endpointUrl clears the icon hash cache automatically.
+        store.saveConfig(validConfig(endpointUrl = urlB))
+        assertThat(store.loadSyncedIconHashes(urlA)).isEmpty()
+        assertThat(store.loadSyncedIconHashes(urlB)).isEmpty()
+
+        // 6. Resetting cursor also clears the icon hash cache.
+        store.recordSyncedIconHashes(urlB, mapOf("com.chat" to "cccc3333dddd4444"))
+        assertThat(store.loadSyncedIconHashes(urlB)).isNotEmpty()
+        store.resetCursor()
+        assertThat(store.loadSyncedIconHashes(urlB)).isEmpty()
+    }
+
+    @Test
+    fun syncRespectsIncludeAppMetadataAndIncludeAppIconsSwitches() {
+        db.getUsageIntervalDao().insertNonOverlapping(listOf(UsageInterval(100L, 200L, "com.app")))
+        val resolver = AppMetadataResolver { pkgs, includeIcons, _, _ ->
+            pkgs.associateWith {
+                AppMetadata(
+                    label = "App",
+                    category = "game",
+                    iconHash = if (includeIcons) "1111222233334444" else null,
+                    iconWebpBase64 = if (includeIcons) "UklGR-icon" else null
+                )
+            }
+        }
+        lateinit var lastJson: JSONObject
+        val coord = coordinator(
+            transport = WebhookTransport { req ->
+                lastJson = JSONObject(String(req.body, Charsets.UTF_8))
+                WebhookResponse(200)
+            },
+            appMetadataResolver = resolver
+        )
+
+        store.saveConfig(validConfig(includeAppMetadata = false, includeAppIcons = false))
+        coord.sync()
+        assertThat(lastJson.has("deviceMeta")).isFalse()
+        assertThat(lastJson.has("appMetadata")).isFalse()
+
+        store.resetCursor()
+        store.saveConfig(validConfig(includeAppMetadata = true, includeAppIcons = false))
+        coord.sync()
+        assertThat(lastJson.has("deviceMeta")).isTrue()
+        assertThat(lastJson.getJSONObject("appMetadata").getJSONObject("com.app").has("iconWebpBase64")).isFalse()
     }
 
     @Test
@@ -233,19 +421,27 @@ class WebhookSyncCoordinatorTest {
     @Test
     fun validationRejectsHttpMissingCredentialsAndRedactsToString() {
         val httpConfig = validConfig().copy(endpointUrl = "http://example.com/ingest")
-        assertThat(httpConfig.validate()).isInstanceOf(WebhookConfig.ValidationResult.Invalid::class.java)
+        assertThat(httpConfig.validate(allowLocalHttp = false)).isInstanceOf(WebhookConfig.ValidationResult.Invalid::class.java)
+        assertThat(httpConfig.validate(allowLocalHttp = true)).isInstanceOf(WebhookConfig.ValidationResult.Invalid::class.java)
 
         val invalidUrl = validConfig().copy(endpointUrl = "not a url")
-        assertThat(invalidUrl.validate()).isInstanceOf(WebhookConfig.ValidationResult.Invalid::class.java)
+        assertThat(invalidUrl.validate(allowLocalHttp = false)).isInstanceOf(WebhookConfig.ValidationResult.Invalid::class.java)
 
         val noAuth = validConfig(hmacSecret = " ", bearerToken = "")
-        assertThat(noAuth.validate()).isInstanceOf(WebhookConfig.ValidationResult.Invalid::class.java)
+        assertThat(noAuth.validate(allowLocalHttp = false)).isInstanceOf(WebhookConfig.ValidationResult.Invalid::class.java)
 
-        val secretConfig = validConfig(hmacSecret = "super-secret-hmac", bearerToken = "super-secret-bearer")
-        assertThat(secretConfig.validate()).isEqualTo(WebhookConfig.ValidationResult.Valid)
+        val secretConfig = validConfig(
+            hmacSecret = "super-secret-hmac",
+            bearerToken = "super-secret-bearer",
+            excludedPackages = setOf("com.a"),
+            hiddenPackages = setOf("com.b", "com.c")
+        )
+        assertThat(secretConfig.validate(allowLocalHttp = false)).isEqualTo(WebhookConfig.ValidationResult.Valid)
         val rendered = secretConfig.toString()
         assertThat(rendered).doesNotContain("super-secret-hmac")
         assertThat(rendered).doesNotContain("super-secret-bearer")
         assertThat(rendered).contains("[REDACTED]")
+        assertThat(rendered).contains("excludedPackagesCount=1")
+        assertThat(rendered).contains("hiddenPackagesCount=2")
     }
 }
