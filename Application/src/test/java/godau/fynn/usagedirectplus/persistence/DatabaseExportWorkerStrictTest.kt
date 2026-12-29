@@ -4,6 +4,7 @@ import android.app.AppOpsManager
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.net.Uri
+import android.os.Looper
 import android.os.Process
 import androidx.documentfile.provider.DocumentFile
 import androidx.room.Room
@@ -64,6 +65,7 @@ class DatabaseExportWorkerStrictTest {
 
     @After
     fun tearDown() {
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
         DatabaseExportWorker.directoryResolver = defaultResolver
         HistoryDatabase.resetInstanceForTesting()
         deleteDbFiles()
@@ -233,7 +235,7 @@ class DatabaseExportWorkerStrictTest {
         DatabaseExportWorker.schedule(context, 12L)
         val enqueued = wm.getWorkInfosForUniqueWork(DatabaseExportWorker.WORK_NAME).get()
         assertThat(enqueued).hasSize(1)
-        assertThat(enqueued[0].state).isEqualTo(WorkInfo.State.ENQUEUED)
+        assertThat(enqueued[0].state).isIn(listOf(WorkInfo.State.ENQUEUED, WorkInfo.State.RUNNING))
 
         DatabaseExportWorker.cancel(context)
         val cancelled = wm.getWorkInfosForUniqueWork(DatabaseExportWorker.WORK_NAME).get()

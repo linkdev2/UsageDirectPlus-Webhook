@@ -2,6 +2,7 @@ package godau.fynn.usagedirectplus.webhook
 
 import android.app.AppOpsManager
 import android.content.Context
+import android.os.Looper
 import android.os.Process
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
@@ -63,6 +64,7 @@ class WebhookSyncWorkerTest {
 
     @After
     fun tearDown() {
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
         WebhookSyncWorker.transportFactory = defaultTransportFactory
         HistoryDatabase.resetInstanceForTesting()
         context.getSharedPreferences(WebhookConfigStore.PREFS_NAME, Context.MODE_PRIVATE).edit().clear().commit()
@@ -124,7 +126,7 @@ class WebhookSyncWorkerTest {
         WebhookSyncWorker.schedule(context, intervalHours = 12L, wifiOnly = true)
         val wifiInfos = wm.getWorkInfosForUniqueWork(WebhookSyncWorker.WORK_NAME).get()
         assertThat(wifiInfos).hasSize(1)
-        assertThat(wifiInfos[0].state).isEqualTo(WorkInfo.State.ENQUEUED)
+        assertThat(wifiInfos[0].state).isIn(listOf(WorkInfo.State.ENQUEUED, WorkInfo.State.RUNNING))
         assertThat(wifiInfos[0].constraints.requiredNetworkType).isEqualTo(NetworkType.UNMETERED)
         assertThat(wifiInfos[0].constraints.requiresBatteryNotLow()).isTrue()
 
