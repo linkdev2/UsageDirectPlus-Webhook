@@ -20,7 +20,7 @@ class BootReceiver : BroadcastReceiver() {
         }
         val webhookConfig = WebhookConfigStore.of(appContext).loadConfig()
         if (webhookConfig.enabled && webhookConfig.validate() is WebhookConfig.ValidationResult.Valid) {
-            WebhookSyncWorker.schedule(appContext, webhookConfig.intervalHours, webhookConfig.wifiOnly)
+            WebhookSyncWorker.schedule(appContext, webhookConfig.intervalMinutes, webhookConfig.wifiOnly)
         }
     }
 

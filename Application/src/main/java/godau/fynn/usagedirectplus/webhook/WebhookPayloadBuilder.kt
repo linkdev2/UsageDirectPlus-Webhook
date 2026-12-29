@@ -153,10 +153,10 @@ class PackageManagerAppMetadataResolver(
             }
 
             if (info == null) {
-                if (hiddenByUser) {
+                if (hiddenByUser || customColorHex != null) {
                     result[pkg] = AppMetadata(
                         label = AppInfoCache.nameMap[pkg]?.trim()?.ifEmpty { null },
-                        hiddenByUser = true,
+                        hiddenByUser = hiddenByUser,
                         category = WebhookPayloadBuilder.CATEGORY_UNDEFINED,
                         accentColor = customColorHex
                     )
@@ -342,7 +342,8 @@ object WebhookPayloadBuilder {
         includeAppIcons: Boolean = true,
         knownIconHashes: Map<String, String> = emptyMap(),
         excludedPackages: Set<String> = emptySet(),
-        hiddenPackages: Set<String> = emptySet()
+        hiddenPackages: Set<String> = emptySet(),
+        extraMetadataPackages: Set<String> = emptySet()
     ): BuiltWebhookPayload {
         val visibleIntervals = if (excludedPackages.isEmpty()) {
             intervals
@@ -352,6 +353,12 @@ object WebhookPayloadBuilder {
         val distinctPackages = LinkedHashSet<String>()
         for (interval in visibleIntervals) {
             distinctPackages.add(interval.applicationId)
+        }
+        for (pkg in extraMetadataPackages) {
+            val cleanPkg = pkg.trim()
+            if (cleanPkg.isNotEmpty() && cleanPkg !in excludedPackages) {
+                distinctPackages.add(cleanPkg)
+            }
         }
         // Privacy exclusion always takes precedence over hiddenByUser marking.
         val effectiveHidden = if (excludedPackages.isEmpty()) {
@@ -416,7 +423,8 @@ object WebhookPayloadBuilder {
         includeAppIcons: Boolean = true,
         knownIconHashes: Map<String, String> = emptyMap(),
         excludedPackages: Set<String> = emptySet(),
-        hiddenPackages: Set<String> = emptySet()
+        hiddenPackages: Set<String> = emptySet(),
+        extraMetadataPackages: Set<String> = emptySet()
     ): ByteArray = buildPayload(
         deviceId = deviceId,
         sentAtMs = sentAtMs,
@@ -430,7 +438,8 @@ object WebhookPayloadBuilder {
         includeAppIcons = includeAppIcons,
         knownIconHashes = knownIconHashes,
         excludedPackages = excludedPackages,
-        hiddenPackages = hiddenPackages
+        hiddenPackages = hiddenPackages,
+        extraMetadataPackages = extraMetadataPackages
     ).body
 
     @SuppressLint("InlinedApi")

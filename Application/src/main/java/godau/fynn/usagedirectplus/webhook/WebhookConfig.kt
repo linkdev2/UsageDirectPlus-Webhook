@@ -122,7 +122,7 @@ data class WebhookConfig(
     val hmacSecret: String = "",
     val bearerToken: String = "",
     val deviceId: String = "",
-    val intervalHours: Long = WebhookConfigStore.DEFAULT_INTERVAL_HOURS,
+    val intervalMinutes: Long = WebhookConfigStore.DEFAULT_INTERVAL_MINUTES,
     val wifiOnly: Boolean = false,
     val includeAppMetadata: Boolean = true,
     val includeAppIcons: Boolean = true,
@@ -176,8 +176,11 @@ data class WebhookConfig(
         if (hmacSecret.trim().isEmpty() && bearerToken.trim().isEmpty()) {
             return ValidationResult.Invalid("Provide an HMAC secret, a Bearer token, or both")
         }
-        if (intervalHours !in WebhookConfigStore.SUPPORTED_INTERVAL_HOURS) {
-            return ValidationResult.Invalid("Unsupported sync interval: ${intervalHours}h")
+        if (intervalMinutes !in WebhookConfigStore.MIN_INTERVAL_MINUTES..WebhookConfigStore.MAX_INTERVAL_MINUTES) {
+            return ValidationResult.Invalid(
+                "Sync interval must be between ${WebhookConfigStore.MIN_INTERVAL_MINUTES} minute and " +
+                    "${WebhookConfigStore.MAX_INTERVAL_MINUTES} minutes (7 days)"
+            )
         }
         return ValidationResult.Valid
     }
@@ -187,7 +190,7 @@ data class WebhookConfig(
         val redactedBearer = if (bearerToken.isEmpty()) "" else "[REDACTED]"
         return "WebhookConfig(enabled=$enabled, endpointUrl='$endpointUrl', " +
             "hmacSecret='$redactedHmac', bearerToken='$redactedBearer', " +
-            "deviceId='$deviceId', intervalHours=$intervalHours, wifiOnly=$wifiOnly, " +
+            "deviceId='$deviceId', intervalMinutes=$intervalMinutes, wifiOnly=$wifiOnly, " +
             "includeAppMetadata=$includeAppMetadata, includeAppIcons=$includeAppIcons, " +
             "excludedPackagesCount=${excludedPackages.size}, hiddenPackagesCount=${hiddenPackages.size})"
     }
@@ -261,13 +264,30 @@ class WebhookConfigStore(
         return fresh
     }
 
+    private fun loadIntervalMinutes(): Long {
+        if (prefs.contains(PREF_INTERVAL_MINUTES)) {
+            return prefs.getLong(PREF_INTERVAL_MINUTES, DEFAULT_INTERVAL_MINUTES)
+        }
+        if (prefs.contains(PREF_INTERVAL_HOURS)) {
+            val legacyHours = prefs.getLong(PREF_INTERVAL_HOURS, -1L)
+            val migrated = if (legacyHours > 0L) {
+                (legacyHours * 60L).coerceIn(MIN_INTERVAL_MINUTES, MAX_INTERVAL_MINUTES)
+            } else {
+                DEFAULT_INTERVAL_MINUTES
+            }
+            prefs.edit().putLong(PREF_INTERVAL_MINUTES, migrated).apply()
+            return migrated
+        }
+        return DEFAULT_INTERVAL_MINUTES
+    }
+
     fun loadConfig(): WebhookConfig = WebhookConfig(
         enabled = prefs.getBoolean(PREF_ENABLED, false),
         endpointUrl = prefs.getString(PREF_ENDPOINT_URL, "") ?: "",
         hmacSecret = prefs.getString(PREF_HMAC_SECRET, "") ?: "",
         bearerToken = prefs.getString(PREF_BEARER_TOKEN, "") ?: "",
         deviceId = ensureDeviceId(),
-        intervalHours = prefs.getLong(PREF_INTERVAL_HOURS, DEFAULT_INTERVAL_HOURS),
+        intervalMinutes = loadIntervalMinutes(),
         wifiOnly = prefs.getBoolean(PREF_WIFI_ONLY, false),
         includeAppMetadata = prefs.getBoolean(PREF_INCLUDE_APP_METADATA, true),
         includeAppIcons = prefs.getBoolean(PREF_INCLUDE_APP_ICONS, true),
@@ -288,18 +308,61 @@ class WebhookConfigStore(
             .putString(PREF_HMAC_SECRET, config.hmacSecret.trim())
             .putString(PREF_BEARER_TOKEN, config.bearerToken.trim())
             .putString(PREF_DEVICE_ID, effectiveId)
-            .putLong(PREF_INTERVAL_HOURS, config.intervalHours)
+            .putLong(PREF_INTERVAL_MINUTES, config.intervalMinutes)
             .putBoolean(PREF_WIFI_ONLY, config.wifiOnly)
             .putBoolean(PREF_INCLUDE_APP_METADATA, config.includeAppMetadata)
             .putBoolean(PREF_INCLUDE_APP_ICONS, config.includeAppIcons)
             .putStringSet(PREF_EXCLUDED_PACKAGES, excludedCopy)
             .putStringSet(PREF_HIDDEN_PACKAGES, hiddenCopy)
 
+        if (excludedCopy.isNotEmpty()) {
+            val currentPending = loadPendingMetadataPackages()
+            val remainingPending = currentPending - excludedCopy
+            if (remainingPending.size != currentPending.size) {
+                if (remainingPending.isEmpty()) {
+                    editor.remove(PREF_PENDING_METADATA_PACKAGES)
+                } else {
+                    editor.putStringSet(PREF_PENDING_METADATA_PACKAGES, HashSet(remainingPending))
+                }
+            }
+        }
+
         if (previousUrl != newUrl) {
             editor.remove(PREF_ICON_CACHE_URL)
                 .remove(PREF_ICON_HASHES_JSON)
         }
         editor.apply()
+    }
+
+    fun loadPendingMetadataPackages(): Set<String> =
+        sanitizePackageSet(prefs.getStringSet(PREF_PENDING_METADATA_PACKAGES, null).orEmpty())
+
+    fun addPendingMetadataPackages(packages: Collection<String>) {
+        val toAdd = sanitizePackageSet(packages)
+        if (toAdd.isEmpty()) return
+        val updated = HashSet(loadPendingMetadataPackages())
+        updated.addAll(toAdd)
+        prefs.edit().putStringSet(PREF_PENDING_METADATA_PACKAGES, updated).apply()
+    }
+
+    fun removePendingMetadataPackages(packages: Collection<String>) {
+        val toRemove = sanitizePackageSet(packages)
+        if (toRemove.isEmpty()) return
+        val current = loadPendingMetadataPackages()
+        if (current.isEmpty()) return
+        val updated = HashSet(current)
+        if (!updated.removeAll(toRemove)) return
+        val editor = prefs.edit()
+        if (updated.isEmpty()) {
+            editor.remove(PREF_PENDING_METADATA_PACKAGES)
+        } else {
+            editor.putStringSet(PREF_PENDING_METADATA_PACKAGES, updated)
+        }
+        editor.apply()
+    }
+
+    fun clearPendingMetadataPackages() {
+        prefs.edit().remove(PREF_PENDING_METADATA_PACKAGES).apply()
     }
 
     fun loadCursor(): WebhookSyncCursor = WebhookSyncCursor(
@@ -325,6 +388,7 @@ class WebhookConfigStore(
         prefs.edit()
             .remove(PREF_ICON_CACHE_URL)
             .remove(PREF_ICON_HASHES_JSON)
+            .remove(PREF_PENDING_METADATA_PACKAGES)
             .putString(PREF_LAST_SYNC_STATUS, "Cursor reset (full re-sync pending)")
             .putInt(PREF_CONSECUTIVE_FAILURES, 0)
             .apply()
@@ -421,7 +485,7 @@ class WebhookConfigStore(
             .apply()
     }
 
-    private fun sanitizePackageSet(packages: Set<String>): HashSet<String> {
+    private fun sanitizePackageSet(packages: Collection<String>): HashSet<String> {
         val copy = HashSet<String>(packages.size)
         for (pkg in packages) {
             val trimmed = pkg.trim()
@@ -432,15 +496,19 @@ class WebhookConfigStore(
 
     companion object {
         const val PREFS_NAME = "webhook_sync"
-        const val DEFAULT_INTERVAL_HOURS = 12L
-        val SUPPORTED_INTERVAL_HOURS = longArrayOf(6L, 12L, 24L, 48L)
+        const val MIN_INTERVAL_MINUTES = 1L
+        const val MAX_INTERVAL_MINUTES = 10_080L
+        const val MIN_PERIODIC_INTERVAL_MINUTES = 15L
+        const val DEFAULT_INTERVAL_MINUTES = 720L
 
         const val PREF_ENABLED = "enabled"
         const val PREF_ENDPOINT_URL = "endpoint_url"
         const val PREF_HMAC_SECRET = "hmac_secret"
         const val PREF_BEARER_TOKEN = "bearer_token"
         const val PREF_DEVICE_ID = "device_id"
-        const val PREF_INTERVAL_HOURS = "interval_hours"
+        const val PREF_INTERVAL_HOURS = "interval_hours" // Kept solely for migration from v0.10.0 / v0.11.0
+        const val PREF_INTERVAL_MINUTES = "interval_minutes"
+        const val PREF_PENDING_METADATA_PACKAGES = "pending_metadata_packages"
         const val PREF_WIFI_ONLY = "wifi_only"
         const val PREF_INCLUDE_APP_METADATA = "include_app_metadata"
         const val PREF_INCLUDE_APP_ICONS = "include_app_icons"
@@ -494,6 +562,16 @@ class WebhookConfigStore(
                 .trim('-')
             return sanitized.ifEmpty { "android-device" }
         }
+
+        /**
+         * Returns packages whose `hiddenByUser` flag changed (added or removed),
+         * strictly excluding privacy-excluded packages.
+         */
+        fun computeHiddenMetadataDiff(
+            oldHidden: Set<String>,
+            newHidden: Set<String>,
+            excludedPackages: Set<String>
+        ): Set<String> = ((oldHidden - newHidden) union (newHidden - oldHidden)) - excludedPackages
 
         /**
          * Generates a default opaque device identifier.

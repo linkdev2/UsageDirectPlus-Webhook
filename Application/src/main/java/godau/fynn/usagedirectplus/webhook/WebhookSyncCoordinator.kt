@@ -13,7 +13,8 @@ sealed class WebhookSyncOutcome {
         val intervalsSent: Int,
         val screenEventsSent: Int,
         val batchesSent: Int,
-        val hasMore: Boolean
+        val hasMore: Boolean,
+        val metadataPackagesSent: Int = 0
     ) : WebhookSyncOutcome()
 
     object Disabled : WebhookSyncOutcome()
@@ -73,9 +74,21 @@ class WebhookSyncCoordinator(
         val deviceMeta = if (includeAppMetadata) deviceMetadataProvider() else null
         val syncedIconHashes = configStore.loadSyncedIconHashes(endpointUrl).toMutableMap()
 
+        val rawPendingMetadata = configStore.loadPendingMetadataPackages()
+        val excludedPending = rawPendingMetadata.intersect(excludedPackages)
+        if (excludedPending.isNotEmpty()) {
+            configStore.removePendingMetadataPackages(excludedPending)
+        }
+        var pendingMetadata: Set<String> = if (includeAppMetadata) {
+            rawPendingMetadata - excludedPackages
+        } else {
+            emptySet()
+        }
+
         var cursor = configStore.loadCursor()
         var totalIntervalsSent = 0
         var totalScreenEventsSent = 0
+        var totalMetadataPackagesSent = 0
         var batchesSent = 0
         var pagesRead = 0
         val maxPages = maxBatchesPerRun * MAX_PAGES_PER_BATCH_MULTIPLIER
@@ -94,29 +107,12 @@ class WebhookSyncCoordinator(
                 limit = batchSize
             )
 
+            var isMetadataOnlyBatch = false
+            val batchIntervals: List<UsageInterval>
+            val batchScreenEvents: List<ScreenEvent>
+
             if (rawIntervals.isEmpty() && screenEvents.isEmpty()) {
-                if (batchesSent == 0) {
-                    configStore.recordSuccess(clockMs(), "OK (up to date)")
-                }
-                return WebhookSyncOutcome.Success(
-                    intervalsSent = totalIntervalsSent,
-                    screenEventsSent = totalScreenEventsSent,
-                    batchesSent = batchesSent,
-                    hasMore = false
-                )
-            }
-
-            val filteredIntervals = if (excludedPackages.isEmpty()) {
-                rawIntervals
-            } else {
-                rawIntervals.filterNot { it.applicationId in excludedPackages }
-            }
-
-            // If an entire batch only contained excluded intervals, advance cursor without hitting the network.
-            if (filteredIntervals.isEmpty() && screenEvents.isEmpty()) {
-                cursor = advanceCursor(cursor, rawIntervals, screenEvents)
-                configStore.saveCursor(cursor)
-                if (rawIntervals.size < batchSize && screenEvents.size < batchSize) {
+                if (pendingMetadata.isEmpty()) {
                     if (batchesSent == 0) {
                         configStore.recordSuccess(clockMs(), "OK (up to date)")
                     }
@@ -124,20 +120,58 @@ class WebhookSyncCoordinator(
                         intervalsSent = totalIntervalsSent,
                         screenEventsSent = totalScreenEventsSent,
                         batchesSent = batchesSent,
-                        hasMore = false
+                        hasMore = false,
+                        metadataPackagesSent = totalMetadataPackagesSent
                     )
                 }
-                continue
+                isMetadataOnlyBatch = true
+                batchIntervals = emptyList()
+                batchScreenEvents = emptyList()
+            } else {
+                val filteredIntervals = if (excludedPackages.isEmpty()) {
+                    rawIntervals
+                } else {
+                    rawIntervals.filterNot { it.applicationId in excludedPackages }
+                }
+
+                // If an entire batch only contained excluded intervals, advance cursor without hitting the network.
+                if (filteredIntervals.isEmpty() && screenEvents.isEmpty()) {
+                    cursor = advanceCursor(cursor, rawIntervals, screenEvents)
+                    configStore.saveCursor(cursor)
+                    if (rawIntervals.size < batchSize && screenEvents.size < batchSize) {
+                        if (pendingMetadata.isEmpty()) {
+                            if (batchesSent == 0) {
+                                configStore.recordSuccess(clockMs(), "OK (up to date)")
+                            }
+                            return WebhookSyncOutcome.Success(
+                                intervalsSent = totalIntervalsSent,
+                                screenEventsSent = totalScreenEventsSent,
+                                batchesSent = batchesSent,
+                                hasMore = false,
+                                metadataPackagesSent = totalMetadataPackagesSent
+                            )
+                        }
+                        isMetadataOnlyBatch = true
+                        batchIntervals = emptyList()
+                        batchScreenEvents = emptyList()
+                    } else {
+                        continue
+                    }
+                } else {
+                    batchIntervals = filteredIntervals
+                    batchScreenEvents = screenEvents
+                }
             }
 
+            val batchPendingMetadata = pendingMetadata
             val sentAtMs = clockMs()
             val timestampSeconds = sentAtMs / 1000L
             val builtPayload = WebhookPayloadBuilder.buildPayload(
                 deviceId = deviceId,
                 sentAtMs = sentAtMs,
                 timezoneId = timezoneId,
-                intervals = filteredIntervals,
-                screenEvents = screenEvents,
+                intervals = batchIntervals,
+                screenEvents = batchScreenEvents,
                 labelResolver = labelResolver,
                 deviceMeta = deviceMeta,
                 appMetadataResolver = appMetadataResolver,
@@ -145,7 +179,8 @@ class WebhookSyncCoordinator(
                 includeAppIcons = includeAppIcons,
                 knownIconHashes = syncedIconHashes,
                 excludedPackages = excludedPackages,
-                hiddenPackages = effectiveHiddenPackages
+                hiddenPackages = effectiveHiddenPackages,
+                extraMetadataPackages = batchPendingMetadata
             )
             val headers = buildHeaders(
                 timestampSeconds = timestampSeconds,
@@ -165,26 +200,36 @@ class WebhookSyncCoordinator(
 
             when {
                 response.statusCode in 200..299 -> {
-                    // Always advance cursor using rawIntervals so excluded rows never stall sync.
-                    cursor = advanceCursor(cursor, rawIntervals, screenEvents)
-                    totalIntervalsSent += filteredIntervals.size
-                    totalScreenEventsSent += screenEvents.size
+                    if (!isMetadataOnlyBatch) {
+                        // Always advance cursor using rawIntervals so excluded rows never stall sync.
+                        cursor = advanceCursor(cursor, rawIntervals, screenEvents)
+                        totalIntervalsSent += batchIntervals.size
+                        totalScreenEventsSent += batchScreenEvents.size
+                        configStore.saveCursor(cursor)
+                    }
+                    if (batchPendingMetadata.isNotEmpty()) {
+                        configStore.removePendingMetadataPackages(batchPendingMetadata)
+                        totalMetadataPackagesSent += batchPendingMetadata.size
+                        pendingMetadata = emptySet()
+                    }
                     batchesSent++
-                    configStore.saveCursor(cursor)
                     if (builtPayload.sentIconHashes.isNotEmpty()) {
                         syncedIconHashes.putAll(builtPayload.sentIconHashes)
                         configStore.recordSyncedIconHashes(endpointUrl, builtPayload.sentIconHashes)
                     }
-                    configStore.recordSuccess(
-                        sentAtMs,
+                    val statusMessage = if (totalIntervalsSent == 0 && totalScreenEventsSent == 0 && totalMetadataPackagesSent > 0) {
+                        "OK (+$totalMetadataPackagesSent app metadata)"
+                    } else {
                         "OK (+$totalIntervalsSent intervals, +$totalScreenEventsSent events)"
-                    )
-                    if (rawIntervals.size < batchSize && screenEvents.size < batchSize) {
+                    }
+                    configStore.recordSuccess(sentAtMs, statusMessage)
+                    if (isMetadataOnlyBatch || (rawIntervals.size < batchSize && screenEvents.size < batchSize)) {
                         return WebhookSyncOutcome.Success(
                             intervalsSent = totalIntervalsSent,
                             screenEventsSent = totalScreenEventsSent,
                             batchesSent = batchesSent,
-                            hasMore = false
+                            hasMore = false,
+                            metadataPackagesSent = totalMetadataPackagesSent
                         )
                     }
                 }
@@ -207,7 +252,8 @@ class WebhookSyncCoordinator(
             intervalsSent = totalIntervalsSent,
             screenEventsSent = totalScreenEventsSent,
             batchesSent = batchesSent,
-            hasMore = true
+            hasMore = true,
+            metadataPackagesSent = totalMetadataPackagesSent
         )
     }
 
