@@ -17,7 +17,7 @@ android {
     namespace = "godau.fynn.usagedirectplus"
 
     defaultConfig {
-        applicationId = "aah.mozart.usagedirectplus"
+        applicationId = "io.github.linkdev2.usagedirectplus"
         minSdk = 26
         targetSdk = 34
         versionCode = (versionProps["VERSION_CODE"] as? String)?.toIntOrNull() ?: 10

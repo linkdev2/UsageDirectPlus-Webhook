@@ -16,6 +16,9 @@ import androidx.work.testing.SynchronousExecutor
 import androidx.work.testing.TestListenableWorkerBuilder
 import androidx.work.testing.WorkManagerTestInitHelper
 import com.google.common.truth.Truth.assertThat
+import godau.fynn.usagedirectplus.webhook.WebhookConfig
+import godau.fynn.usagedirectplus.webhook.WebhookConfigStore
+import godau.fynn.usagedirectplus.webhook.WebhookSyncWorker
 import godau.fynn.usagedirectplus.wrapper.EventLogWrapper
 import godau.fynn.usagedirectplus.wrapper.UsageStatsManagerWrapper
 import io.mockk.every
@@ -42,6 +45,7 @@ class UsageSyncAndColorOsHardeningTest {
         context = ApplicationProvider.getApplicationContext()
         HistoryDatabase.resetInstanceForTesting()
         context.getSharedPreferences(HistoryDatabase.DATABASE_NAME, Context.MODE_PRIVATE).edit().clear().commit()
+        context.getSharedPreferences(WebhookConfigStore.PREFS_NAME, Context.MODE_PRIVATE).edit().clear().commit()
 
         db = Room.inMemoryDatabaseBuilder(context, HistoryDatabase::class.java)
             .allowMainThreadQueries()
@@ -62,6 +66,7 @@ class UsageSyncAndColorOsHardeningTest {
         Shadows.shadowOf(Looper.getMainLooper()).idle()
         HistoryDatabase.resetInstanceForTesting()
         context.getSharedPreferences(HistoryDatabase.DATABASE_NAME, Context.MODE_PRIVATE).edit().clear().commit()
+        context.getSharedPreferences(WebhookConfigStore.PREFS_NAME, Context.MODE_PRIVATE).edit().clear().commit()
     }
 
     private fun setUsageAccessGranted(granted: Boolean) {
@@ -263,5 +268,41 @@ class UsageSyncAndColorOsHardeningTest {
             assertThat(exportInfos).hasSize(1)
             assertThat(exportInfos[0].state).isIn(listOf(WorkInfo.State.ENQUEUED, WorkInfo.State.RUNNING))
         }
+    }
+
+    @Test
+    fun bootReceiverReschedulesWebhookOnlyWhenEnabledAndValid() {
+        val receiver = BootReceiver()
+        val wm = WorkManager.getInstance(context)
+        val webhookStore = WebhookConfigStore.of(context)
+
+        // 1. Disabled -> not scheduled
+        receiver.onReceive(context, Intent(Intent.ACTION_BOOT_COMPLETED))
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertThat(wm.getWorkInfosForUniqueWork(WebhookSyncWorker.WORK_NAME).get()).isEmpty()
+
+        // 2. Enabled but invalid (http:// and missing credentials) -> not scheduled
+        webhookStore.saveConfig(
+            WebhookConfig(enabled = true, endpointUrl = "http://example.com/ingest")
+        )
+        receiver.onReceive(context, Intent(Intent.ACTION_BOOT_COMPLETED))
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertThat(wm.getWorkInfosForUniqueWork(WebhookSyncWorker.WORK_NAME).get()).isEmpty()
+
+        // 3. Enabled and valid -> scheduled
+        webhookStore.saveConfig(
+            WebhookConfig(
+                enabled = true,
+                endpointUrl = "https://example.com/ingest",
+                hmacSecret = "boot-secret",
+                intervalHours = 12L,
+                wifiOnly = true
+            )
+        )
+        receiver.onReceive(context, Intent(Intent.ACTION_BOOT_COMPLETED))
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        val webhookInfos = wm.getWorkInfosForUniqueWork(WebhookSyncWorker.WORK_NAME).get()
+        assertThat(webhookInfos).hasSize(1)
+        assertThat(webhookInfos[0].state).isIn(listOf(WorkInfo.State.ENQUEUED, WorkInfo.State.RUNNING))
     }
 }

@@ -85,8 +85,30 @@
     <string name="health_app_info_button">App Info (ColorOS Auto-launch)</string>
     <string name="health_alert_channel_name">Backup &amp; Sync Alerts</string>
 
+    <string name="webhook_settings_title">HTTPS Webhook Sync</string>
+    <string name="webhook_settings_description">Optional incremental sync to your own HTTPS endpoint. Disabled by default. Provide an HMAC-SHA256 secret (recommended), a Bearer token, or both.</string>
+    <string name="webhook_settings_url_hint">Endpoint URL (https://...)</string>
+    <string name="webhook_settings_hmac_hint">HMAC-SHA256 secret (optional)</string>
+    <string name="webhook_settings_bearer_hint">Bearer token (optional)</string>
+    <string name="webhook_settings_device_id_hint">Device ID</string>
+    <string name="webhook_settings_enable">Enable periodic webhook sync</string>
+    <string name="webhook_settings_interval">Webhook sync interval</string>
+    <string name="webhook_settings_wifi_only">Wi-Fi only (unmetered network)</string>
+    <string name="webhook_settings_save">Save</string>
+    <string name="webhook_settings_sync_now">Sync webhook now</string>
+    <string name="webhook_settings_reset_cursor">Reset sync cursor</string>
+    <string name="webhook_settings_saved">Webhook settings saved</string>
+    <string name="webhook_settings_sync_up_to_date">Webhook is already up to date</string>
+    <string name="webhook_settings_sync_success">Sent %1$d intervals and %2$d screen events</string>
+    <string name="webhook_settings_sync_success_more">Sent %1$d intervals and %2$d events (more pending)</string>
+    <string name="webhook_settings_sync_failed">Webhook sync failed: %1$s</string>
+    <string name="webhook_settings_reset_title">Reset webhook sync cursor?</string>
+    <string name="webhook_settings_reset_message">The next sync will re-upload all stored usageIntervals and screenEvents from the beginning. Use this only if your server database was recreated or accepts idempotent upserts.</string>
+    <string name="webhook_settings_reset_confirm">Reset</string>
+    <string name="webhook_settings_reset_done">Webhook sync cursor reset</string>
+
     <string name="usage_intervals_title">Usage intervals</string>
     <string name="usage_intervals_empty">No usage intervals recorded for this day</string>
 
-    <string name="about_message">UsageDirectPlus v%1$s\n\nLicense: GNU GPLv3 or later\n\nFork of usageDirect by Fynn Godau (GPLv3+) and AOSP AppUsageStatistics (Apache 2.0).\n\nLibraries: SmartTabLayout (Apache 2.0), Pikolo (Apache 2.0), chartDirect (MIT).\nIcon by m4TZ (CC BY-SA).</string>
+    <string name="about_message">UsageDirectPlus Webhook Edition v%1$s\n\nLicense: GNU GPLv3 or later\n\nOpt-in HTTPS webhook sync (HMAC-SHA256 / Bearer) fork of colossalcap/UsageDirectPlus and aahmozart/UsageDirectPlus.\nBased on usageDirect by Fynn Godau (GPLv3+) and AOSP AppUsageStatistics (Apache 2.0).\n\nLibraries: SmartTabLayout (Apache 2.0), Pikolo (Apache 2.0), chartDirect (MIT).\nIcon by m4TZ (CC BY-SA).</string>
 </resources>

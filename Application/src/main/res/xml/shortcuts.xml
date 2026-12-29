@@ -7,11 +7,11 @@
         android:shortcutShortLabel="@string/menu_charts">
         <intent
             android:action="android.intent.action.VIEW"
-            android:targetPackage="aah.mozart.usagedirectplus"
+            android:targetPackage="io.github.linkdev2.usagedirectplus"
             android:targetClass="godau.fynn.usagedirectplus.activity.SourceAppUsageStatisticsActivity" />
         <intent
             android:action="android.intent.action.VIEW"
-            android:targetPackage="aah.mozart.usagedirectplus"
+            android:targetPackage="io.github.linkdev2.usagedirectplus"
             android:targetClass="godau.fynn.usagedirectplus.activity.ChartsActivity" />
     </shortcut>
 </shortcuts>

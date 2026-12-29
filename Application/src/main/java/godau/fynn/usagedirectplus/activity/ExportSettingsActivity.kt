@@ -19,11 +19,19 @@ import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.lifecycleScope
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import godau.fynn.usagedirectplus.R
 import godau.fynn.usagedirectplus.databinding.ActivityExportSettingsBinding
 import godau.fynn.usagedirectplus.persistence.DatabaseExportWorker
 import godau.fynn.usagedirectplus.persistence.HistoryDatabase
 import godau.fynn.usagedirectplus.persistence.UsageSyncWorker
+import godau.fynn.usagedirectplus.webhook.HttpsWebhookTransport
+import godau.fynn.usagedirectplus.webhook.PackageManagerAppLabelResolver
+import godau.fynn.usagedirectplus.webhook.WebhookConfig
+import godau.fynn.usagedirectplus.webhook.WebhookConfigStore
+import godau.fynn.usagedirectplus.webhook.WebhookSyncCoordinator
+import godau.fynn.usagedirectplus.webhook.WebhookSyncOutcome
+import godau.fynn.usagedirectplus.webhook.WebhookSyncWorker
 import godau.fynn.usagedirectplus.wrapper.UsageStatsManagerWrapper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -33,6 +41,8 @@ class ExportSettingsActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityExportSettingsBinding
     private lateinit var prefs: SharedPreferences
+    private lateinit var webhookStore: WebhookConfigStore
+    private var isUpdatingWebhookToggle = false
 
     private val pickDirectoryLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -56,8 +66,10 @@ class ExportSettingsActivity : AppCompatActivity() {
         binding = ActivityExportSettingsBinding.inflate(layoutInflater)
         setContentView(binding.root)
         prefs = getSharedPreferences(HistoryDatabase.DATABASE_NAME, MODE_PRIVATE)
+        webhookStore = WebhookConfigStore.of(this)
         setupHealthCardActions()
         setupExportControls()
+        setupWebhookControls()
     }
 
     override fun onResume() {
@@ -165,6 +177,175 @@ class ExportSettingsActivity : AppCompatActivity() {
         }
     }
 
+    private fun setupWebhookControls() {
+        val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, WEBHOOK_INTERVAL_LABELS).apply {
+            setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        }
+        binding.webhookIntervalSpinner.adapter = adapter
+
+        val saved = webhookStore.loadConfig()
+        binding.webhookUrlInput.setText(saved.endpointUrl)
+        binding.webhookHmacSecretInput.setText(saved.hmacSecret)
+        binding.webhookBearerTokenInput.setText(saved.bearerToken)
+        binding.webhookDeviceIdInput.setText(saved.effectiveDeviceId())
+        WEBHOOK_INTERVAL_VALUES.indexOf(saved.intervalHours)
+            .takeIf { it >= 0 }
+            ?.let(binding.webhookIntervalSpinner::setSelection)
+            ?: binding.webhookIntervalSpinner.setSelection(WEBHOOK_INTERVAL_VALUES.indexOf(WebhookConfigStore.DEFAULT_INTERVAL_HOURS))
+
+        binding.webhookWifiOnlySwitch.isChecked = saved.wifiOnly
+        binding.webhookToggle.isChecked = saved.enabled
+        setWebhookScheduleControlsEnabled(saved.enabled)
+
+        binding.webhookToggle.setOnCheckedChangeListener { _, checked ->
+            if (isUpdatingWebhookToggle) return@setOnCheckedChangeListener
+            if (checked) {
+                val candidate = readWebhookConfigFromInputs(enabled = true)
+                val validation = candidate.validate()
+                if (validation is WebhookConfig.ValidationResult.Invalid) {
+                    Toast.makeText(this, validation.reason, Toast.LENGTH_LONG).show()
+                    isUpdatingWebhookToggle = true
+                    binding.webhookToggle.isChecked = false
+                    isUpdatingWebhookToggle = false
+                    return@setOnCheckedChangeListener
+                }
+                webhookStore.saveConfig(candidate)
+                setWebhookScheduleControlsEnabled(true)
+                WebhookSyncWorker.schedule(this, candidate.intervalHours, candidate.wifiOnly)
+                Toast.makeText(this, R.string.webhook_settings_saved, Toast.LENGTH_SHORT).show()
+            } else {
+                webhookStore.saveConfig(readWebhookConfigFromInputs(enabled = false))
+                setWebhookScheduleControlsEnabled(false)
+                WebhookSyncWorker.cancel(this)
+            }
+        }
+
+        binding.webhookIntervalSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                val current = readWebhookConfigFromInputs(enabled = binding.webhookToggle.isChecked)
+                webhookStore.saveConfig(current)
+                if (current.enabled && current.validate() is WebhookConfig.ValidationResult.Valid) {
+                    WebhookSyncWorker.schedule(this@ExportSettingsActivity, current.intervalHours, current.wifiOnly)
+                }
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+
+        binding.webhookWifiOnlySwitch.setOnCheckedChangeListener { _, _ ->
+            val current = readWebhookConfigFromInputs(enabled = binding.webhookToggle.isChecked)
+            webhookStore.saveConfig(current)
+            if (current.enabled && current.validate() is WebhookConfig.ValidationResult.Valid) {
+                WebhookSyncWorker.schedule(this, current.intervalHours, current.wifiOnly)
+            }
+        }
+
+        binding.webhookSaveButton.setOnClickListener {
+            val candidate = readWebhookConfigFromInputs(enabled = binding.webhookToggle.isChecked)
+            if (candidate.enabled) {
+                val validation = candidate.validate()
+                if (validation is WebhookConfig.ValidationResult.Invalid) {
+                    Toast.makeText(this, validation.reason, Toast.LENGTH_LONG).show()
+                    return@setOnClickListener
+                }
+                webhookStore.saveConfig(candidate)
+                WebhookSyncWorker.schedule(this, candidate.intervalHours, candidate.wifiOnly)
+            } else {
+                webhookStore.saveConfig(candidate)
+            }
+            Toast.makeText(this, R.string.webhook_settings_saved, Toast.LENGTH_SHORT).show()
+        }
+
+        binding.webhookSyncNowButton.setOnClickListener {
+            val candidate = readWebhookConfigFromInputs(enabled = binding.webhookToggle.isChecked)
+            val validation = candidate.validate()
+            if (validation is WebhookConfig.ValidationResult.Invalid) {
+                Toast.makeText(this, validation.reason, Toast.LENGTH_LONG).show()
+                return@setOnClickListener
+            }
+            webhookStore.saveConfig(candidate)
+            binding.webhookSyncNowButton.isEnabled = false
+            lifecycleScope.launch(Dispatchers.IO) {
+                try {
+                    UsageSyncWorker.sync(this@ExportSettingsActivity)
+                } catch (_: Exception) {
+                    // Continue sending already-persisted rows even if system sync fails.
+                }
+                val db = HistoryDatabase.get(this@ExportSettingsActivity)
+                val outcome = WebhookSyncCoordinator(
+                    intervalDao = db.getUsageIntervalDao(),
+                    screenEventDao = db.getScreenEventDao(),
+                    configStore = webhookStore,
+                    transport = HttpsWebhookTransport(),
+                    labelResolver = PackageManagerAppLabelResolver(this@ExportSettingsActivity)
+                ).sync(ignoreEnabledFlag = true)
+
+                withContext(Dispatchers.Main) {
+                    binding.webhookSyncNowButton.isEnabled = true
+                    showWebhookOutcomeToast(outcome)
+                    refreshHealthCard()
+                }
+            }
+        }
+
+        binding.webhookResetCursorButton.setOnClickListener {
+            MaterialAlertDialogBuilder(this)
+                .setTitle(R.string.webhook_settings_reset_title)
+                .setMessage(R.string.webhook_settings_reset_message)
+                .setPositiveButton(R.string.webhook_settings_reset_confirm) { _, _ ->
+                    webhookStore.resetCursor()
+                    Toast.makeText(this, R.string.webhook_settings_reset_done, Toast.LENGTH_SHORT).show()
+                    refreshHealthCard()
+                }
+                .setNegativeButton(R.string.cancel, null)
+                .show()
+        }
+    }
+
+    private fun readWebhookConfigFromInputs(enabled: Boolean): WebhookConfig {
+        val position = binding.webhookIntervalSpinner.selectedItemPosition
+            .coerceIn(0, WEBHOOK_INTERVAL_VALUES.lastIndex)
+        return WebhookConfig(
+            enabled = enabled,
+            endpointUrl = binding.webhookUrlInput.text?.toString().orEmpty(),
+            hmacSecret = binding.webhookHmacSecretInput.text?.toString().orEmpty(),
+            bearerToken = binding.webhookBearerTokenInput.text?.toString().orEmpty(),
+            deviceId = binding.webhookDeviceIdInput.text?.toString().orEmpty(),
+            intervalHours = WEBHOOK_INTERVAL_VALUES[position],
+            wifiOnly = binding.webhookWifiOnlySwitch.isChecked
+        )
+    }
+
+    private fun setWebhookScheduleControlsEnabled(enabled: Boolean) {
+        binding.webhookIntervalSpinner.isEnabled = enabled
+        binding.webhookWifiOnlySwitch.isEnabled = enabled
+    }
+
+    private fun showWebhookOutcomeToast(outcome: WebhookSyncOutcome) {
+        val message = when (outcome) {
+            is WebhookSyncOutcome.Success -> when {
+                outcome.batchesSent == 0 -> getString(R.string.webhook_settings_sync_up_to_date)
+                outcome.hasMore -> getString(
+                    R.string.webhook_settings_sync_success_more,
+                    outcome.intervalsSent,
+                    outcome.screenEventsSent
+                )
+                else -> getString(
+                    R.string.webhook_settings_sync_success,
+                    outcome.intervalsSent,
+                    outcome.screenEventsSent
+                )
+            }
+            is WebhookSyncOutcome.TransientFailure ->
+                getString(R.string.webhook_settings_sync_failed, outcome.reason)
+            is WebhookSyncOutcome.PermanentFailure ->
+                getString(R.string.webhook_settings_sync_failed, outcome.reason)
+            WebhookSyncOutcome.Disabled ->
+                getString(R.string.webhook_settings_sync_up_to_date)
+        }
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+    }
+
     private fun setScheduleControlsEnabled(enabled: Boolean) {
         binding.exportIntervalSpinner.isEnabled = enabled
         binding.exportFixedFilenameSwitch.isEnabled = enabled
@@ -199,13 +380,15 @@ class ExportSettingsActivity : AppCompatActivity() {
             val expStatus = prefs.getString(DatabaseExportWorker.PREF_LAST_EXPORT_STATUS, "Never") ?: "Never"
             val expBytes = prefs.getLong(DatabaseExportWorker.PREF_LAST_EXPORT_BYTES, 0L)
             val sizeStr = if (expBytes > 0L) " • ${expBytes / 1024L} KB" else ""
+            val webhookStatus = webhookStore.loadStatus()
 
             val summary = buildString {
                 appendLine("Usage Access: ${if (hasUsageAccess) "Granted" else "MISSING (re-grant!)"}")
                 appendLine("Battery Optimization: ${if (ignoringBattery) "Unrestricted (OK)" else "Restricted (tap below for ColorOS)"}")
                 appendLine("Stored History: $days days • ${hours}h • $intervals sessions • $screenEvs screen events")
                 appendLine("Last Sync: ${formatTime(syncTime)} ($syncStatus)")
-                append("Last Export: ${formatTime(expTime)} ($expStatus$sizeStr)")
+                appendLine("Last Export: ${formatTime(expTime)} ($expStatus$sizeStr)")
+                append("Last Webhook Sync: ${formatTime(webhookStatus.lastSyncTimeMs)} (${webhookStatus.lastSyncStatus})")
             }
             withContext(Dispatchers.Main) {
                 binding.healthStatusText.text = summary
@@ -221,5 +404,7 @@ class ExportSettingsActivity : AppCompatActivity() {
     companion object {
         private val INTERVAL_VALUES = longArrayOf(6, 12, 24, 48, 168)
         private val INTERVAL_LABELS = arrayOf("6 hours", "12 hours", "24 hours", "48 hours", "7 days")
+        private val WEBHOOK_INTERVAL_VALUES = WebhookConfigStore.SUPPORTED_INTERVAL_HOURS
+        private val WEBHOOK_INTERVAL_LABELS = arrayOf("6 hours", "12 hours", "24 hours", "48 hours")
     }
 }

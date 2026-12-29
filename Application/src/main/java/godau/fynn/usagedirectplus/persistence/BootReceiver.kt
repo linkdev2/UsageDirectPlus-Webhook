@@ -3,6 +3,9 @@ package godau.fynn.usagedirectplus.persistence
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import godau.fynn.usagedirectplus.webhook.WebhookConfig
+import godau.fynn.usagedirectplus.webhook.WebhookConfigStore
+import godau.fynn.usagedirectplus.webhook.WebhookSyncWorker
 
 class BootReceiver : BroadcastReceiver() {
 
@@ -14,6 +17,10 @@ class BootReceiver : BroadcastReceiver() {
         val enabled = prefs.getBoolean(DatabaseExportWorker.PREF_EXPORT_ENABLED, false)
         if (enabled && !prefs.getString(DatabaseExportWorker.PREF_EXPORT_URI, null).isNullOrBlank()) {
             DatabaseExportWorker.schedule(appContext, prefs.getLong(DatabaseExportWorker.PREF_EXPORT_INTERVAL_HOURS, 24L))
+        }
+        val webhookConfig = WebhookConfigStore.of(appContext).loadConfig()
+        if (webhookConfig.enabled && webhookConfig.validate() is WebhookConfig.ValidationResult.Valid) {
+            WebhookSyncWorker.schedule(appContext, webhookConfig.intervalHours, webhookConfig.wifiOnly)
         }
     }
 

@@ -138,6 +138,22 @@ abstract class UsageIntervalDao : BaseAppDao() {
     @Query("SELECT COUNT(*) FROM usageIntervals")
     abstract fun getCount(): Int
 
+    @Query(
+        "SELECT usageIntervals.beginTime AS beginTime, usageIntervals.endTime AS endTime, apps.applicationId AS applicationId " +
+            "FROM usageIntervals INNER JOIN apps ON apps.id = usageIntervals.appId " +
+            "WHERE usageIntervals.endTime > :afterEndTime " +
+            "OR (usageIntervals.endTime = :afterEndTime AND usageIntervals.beginTime > :afterBeginTime) " +
+            "OR (usageIntervals.endTime = :afterEndTime AND usageIntervals.beginTime = :afterBeginTime AND apps.applicationId > :afterApplicationId) " +
+            "ORDER BY usageIntervals.endTime ASC, usageIntervals.beginTime ASC, apps.applicationId ASC " +
+            "LIMIT :limit"
+    )
+    abstract fun getAfterCursor(
+        afterEndTime: Long,
+        afterBeginTime: Long,
+        afterApplicationId: String,
+        limit: Int
+    ): List<UsageInterval>
+
     @Query("SELECT usageIntervals.beginTime AS beginTime, usageIntervals.endTime AS endTime, apps.applicationId AS applicationId FROM usageIntervals INNER JOIN apps ON apps.id = usageIntervals.appId WHERE usageIntervals.beginTime < :rangeEnd AND usageIntervals.endTime > :rangeStart")
     protected abstract fun getOverlappingInRange(rangeStart: Long, rangeEnd: Long): List<UsageInterval>
 
@@ -250,6 +266,15 @@ interface ScreenEventDao {
 
     @Query("SELECT COUNT(*) FROM screenEvents")
     fun getCount(): Int
+
+    @Query(
+        "SELECT * FROM screenEvents " +
+            "WHERE timestamp > :afterTimestamp " +
+            "OR (timestamp = :afterTimestamp AND eventType > :afterEventType) " +
+            "ORDER BY timestamp ASC, eventType ASC " +
+            "LIMIT :limit"
+    )
+    fun getAfterCursor(afterTimestamp: Long, afterEventType: Int, limit: Int): List<ScreenEvent>
 
     companion object {
         fun calculateScreenOnDuration(events: List<ScreenEvent>, windowStart: Long, windowEnd: Long): Long {
